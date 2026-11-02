@@ -1,0 +1,272 @@
+"""Shared helpers for the meanbrain -> JRC2018F registration bridge.
+
+Conventions (all steps):
+- Every volume used for registration is "header-stripped": the raw nibabel array, with the
+  real voxel spacing, origin (0,0,0) and identity direction. Orientation differences live
+  entirely in the initial affine. Images written by these scripts should be read back with
+  ``ants.image_read`` (or ``load_stripped``), not interpreted through their NIfTI affine.
+- Array axes: axis0 = left/right, axis1 = dorsal->ventral (both inputs), axis2 =
+  anterior/posterior (meanbrain header: ->A, JRC header: ->P).
+"""
+import datetime
+import json
+import os
+
+import ants
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import nibabel as nib  # noqa: E402
+import numpy as np  # noqa: E402
+from scipy import ndimage as ndi  # noqa: E402
+from skimage import exposure, filters, measure  # noqa: E402
+
+
+# --------------------------------------------------------------------------- config / IO
+
+def load_config(path):
+    with open(path) as f:
+        cfg = json.load(f)
+    return cfg
+
+
+def load_stripped(path, spacing=None, dtype=np.float32):
+    """Raw array -> ANTs image with real spacing, origin 0, identity direction."""
+    im = nib.load(path)
+    arr = np.asarray(im.dataobj).squeeze().astype(dtype)
+    sp = tuple(float(s) for s in (spacing if spacing is not None else im.header.get_zooms()[:3]))
+    img = ants.from_numpy(arr, origin=(0.0, 0.0, 0.0), spacing=sp, direction=np.eye(3))
+    return img
+
+
+def header_summary(path):
+    im = nib.load(path)
+    h = im.header
+    return {
+        "path": path,
+        "shape": [int(s) for s in im.shape],
+        "dtype": str(h.get_data_dtype()),
+        "zooms": [round(float(z), 6) for z in h.get_zooms()],
+        "axcodes": list(nib.aff2axcodes(im.affine)),
+        "qform_code": int(h["qform_code"]),
+        "sform_code": int(h["sform_code"]),
+        "affine": np.round(im.affine, 4).tolist(),
+    }
+
+
+def antialias_resample(img, target_spacing, interp="linear"):
+    """Gaussian pre-smoothing (FWHM ~ target voxel) before downsampling, then resample."""
+    sp = np.array(img.spacing)
+    tgt = np.array(target_spacing, dtype=float)
+    sig = np.sqrt(np.clip(tgt ** 2 - sp ** 2, 0, None)) / 2.3548
+    if np.any(sig > 0):
+        img = ants.smooth_image(img, sigma=list(sig), sigma_in_physical_coordinates=True)
+    itype = {"linear": 0, "nearest": 1, "bspline": 4}[interp]
+    return ants.resample_image(img, tuple(tgt), use_voxels=False, interp_type=itype)
+
+
+def clahe(img, kernel_um=10.0, clip=0.02, pct=(0.5, 99.5)):
+    """CLAHE with a kernel given in micrometres (Minseung: clip 0.02, 10 um)."""
+    arr = img.numpy().astype(np.float32)
+    lo, hi = np.percentile(arr, pct)
+    arr = np.clip((arr - lo) / (hi - lo + 1e-12), 0, 1)
+    ks = [max(3, int(round(kernel_um / s))) for s in img.spacing]
+    out = exposure.equalize_adapthist(arr, kernel_size=ks, clip_limit=clip).astype(np.float32)
+    return img.new_image_like(out), ks
+
+
+def brain_mask(img, smooth_um=4.0, method="otsu", close_um=8.0, scale=1.0, min_component_frac=0.05):
+    """Smooth -> threshold -> keep components >= min_component_frac of the largest (so detached
+    optic lobes survive; 1.0 = largest only) -> close -> fill holes."""
+    arr = img.numpy().astype(np.float32)
+    sig = [smooth_um / s for s in img.spacing]
+    sm = ndi.gaussian_filter(arr, sig)
+    vals = sm[sm > np.percentile(sm, 1)]
+    thr = {"otsu": filters.threshold_otsu, "li": filters.threshold_li,
+           "triangle": filters.threshold_triangle}[method](vals) * scale
+    m = sm > thr
+    lab = measure.label(m, connectivity=1)
+    if lab.max() > 1:
+        counts = np.bincount(lab.ravel())
+        counts[0] = 0
+        keep = np.nonzero(counts >= min_component_frac * counts.max())[0]
+        m = np.isin(lab, keep)
+    r = [max(1, int(round(close_um / s))) for s in img.spacing]
+    st = _ellipsoid(r)
+    m = ndi.binary_closing(np.pad(m, max(r)), structure=st)[tuple(slice(max(r), -max(r)) for _ in r)]
+    m = fill_holes_3d(m)
+    return img.new_image_like(m.astype(np.float32)), float(thr)
+
+
+def fill_holes_3d(m):
+    m = ndi.binary_fill_holes(m)
+    for ax in range(3):  # also fill per-slice holes open to a neighbouring slice
+        m = np.stack([ndi.binary_fill_holes(s) for s in np.moveaxis(m, ax, 0)], axis=0)
+        m = np.moveaxis(m, 0, ax)
+    return m
+
+
+def _ellipsoid(r):
+    zz = np.ogrid[tuple(slice(-ri, ri + 1) for ri in r)]
+    return sum((z / max(ri, 1e-9)) ** 2 for z, ri in zip(zz, r)) <= 1.0
+
+
+def write(img, path):
+    ants.image_write(img, path)
+    return path
+
+
+# --------------------------------------------------------------------------- labels
+
+def mode_downsample_planes(read_plane, src_shape, src_spacing, tgt_shape, tgt_spacing,
+                           n_labels, check_integer=True):
+    """Majority-vote downsample of an integer label volume, streaming source planes along axis2.
+
+    Target voxel t covers physical [t*ts - ts/2, t*ts + ts/2) (ITK centre convention, origin 0).
+    read_plane(k) must return source plane [:, :, k] as a float/int array.
+    Returns (labels uint8, n_nonint_voxels).
+    """
+    ss = np.asarray(src_spacing, float)
+    ts = np.asarray(tgt_spacing, float)
+    tx = np.clip(np.floor(np.arange(src_shape[0]) * ss[0] / ts[0] + 0.5).astype(int), 0, tgt_shape[0] - 1)
+    ty = np.clip(np.floor(np.arange(src_shape[1]) * ss[1] / ts[1] + 0.5).astype(int), 0, tgt_shape[1] - 1)
+    tz_of_k = np.floor(np.arange(src_shape[2]) * ss[2] / ts[2] + 0.5).astype(int)
+    txy = (tx[:, None] * tgt_shape[1] + ty[None, :]).ravel()  # target in-plane index per src pixel
+    nxy = tgt_shape[0] * tgt_shape[1]
+    out = np.zeros(tgt_shape, np.uint8)
+    nonint = 0
+    for tz in range(tgt_shape[2]):
+        ks = np.where(tz_of_k == tz)[0]
+        if ks.size == 0:
+            continue
+        counts = np.zeros(nxy * n_labels, np.int64)
+        for k in ks:
+            p = np.asarray(read_plane(int(k)))
+            if check_integer:
+                nonint += int(np.count_nonzero(np.abs(p - np.round(p)) > 1e-3))
+            lab = np.clip(np.round(p).astype(np.int64), 0, n_labels - 1).ravel()
+            counts += np.bincount(txy * n_labels + lab, minlength=nxy * n_labels)
+        out[:, :, tz] = counts.reshape(tgt_shape[0], tgt_shape[1], n_labels).argmax(-1)
+    return out, nonint
+
+
+def repair_interpolated_labels(arr, tol=1e-3):
+    """Give every non-integer voxel the label of its nearest integer-valued voxel."""
+    clean = np.abs(arr - np.round(arr)) <= tol
+    _, idx = ndi.distance_transform_edt(~clean, return_indices=True)
+    rounded = np.round(arr).astype(np.int16)
+    return rounded[tuple(idx)], int((~clean).sum())
+
+
+# --------------------------------------------------------------------------- QC plotting
+
+def _norm(a, pct=(1, 99.5)):
+    a = a.astype(np.float32)
+    nz = a[a > 0] if np.any(a > 0) else a
+    lo, hi = np.percentile(nz, pct)
+    return np.clip((a - lo) / (hi - lo + 1e-12), 0, 1)
+
+
+def take(arr, view, idx):
+    """2-D display slice. 'cor' = plane along axis2 (x horizontal, dorsal up),
+    'sag' = plane along axis0 (axis2 horizontal, dorsal up), 'hor' = plane along axis1."""
+    if view == "cor":
+        return arr[:, :, idx].T
+    if view == "sag":
+        return arr[idx, :, :]
+    if view == "hor":
+        return arr[:, idx, :].T
+    raise ValueError(view)
+
+
+def lr_tags(axis0_toward):
+    """Text for the left/right edges of 'cor'/'hor' views, given which way axis0 increases."""
+    if axis0_toward is None:
+        return ("x=0", "x=max")
+    other = {"L": "R", "R": "L"}[axis0_toward]
+    return (other, axis0_toward)  # left edge = low index
+
+
+def annotate_lr(ax, tags, note=""):
+    kw = dict(transform=ax.transAxes, color="yellow", fontsize=9, fontweight="bold",
+              va="top", bbox=dict(facecolor="black", alpha=0.6, pad=1, lw=0))
+    ax.text(0.01, 0.99, tags[0], ha="left", **kw)
+    ax.text(0.99, 0.99, tags[1], ha="right", **kw)
+    if note:
+        ax.text(0.5, 0.01, note, ha="center", transform=ax.transAxes, color="white",
+                fontsize=7, va="bottom", bbox=dict(facecolor="black", alpha=0.5, pad=1, lw=0))
+
+
+def save_fig(fig, path):
+    fig.savefig(path, dpi=110, bbox_inches="tight", facecolor="black")
+    plt.close(fig)
+    return path
+
+
+# --------------------------------------------------------------------------- manifest / README
+
+MANIFEST = "manifest.json"
+
+
+def load_manifest(outdir):
+    p = os.path.join(outdir, MANIFEST)
+    if os.path.exists(p):
+        with open(p) as f:
+            return json.load(f)
+    return {"title": "", "inputs": {}, "conventions": [], "steps": {}}
+
+
+def update_manifest(outdir, step, params=None, files=None, notes=None, inputs=None,
+                    title=None, conventions=None):
+    man = load_manifest(outdir)
+    if title:
+        man["title"] = title
+    if inputs:
+        man["inputs"].update(inputs)
+    if conventions:
+        man["conventions"] = conventions
+    st = man["steps"].setdefault(step, {})
+    st["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
+    if params is not None:
+        st["params"] = params
+    if files is not None:
+        st["files"] = files
+    if notes is not None:
+        st["notes"] = notes
+    with open(os.path.join(outdir, MANIFEST), "w") as f:
+        json.dump(man, f, indent=2, default=str)
+    render_readme(outdir, man)
+    return man
+
+
+def render_readme(outdir, man):
+    L = [f"# {man.get('title') or os.path.basename(outdir.rstrip('/'))}", ""]
+    L += ["Generated from `manifest.json` by `scripts/jrc_bridge` (branch `atlas-registration`). "
+          "Regenerated after every step; edit the code, not this file.", ""]
+    if man.get("conventions"):
+        L += ["## Conventions", ""] + [f"- {c}" for c in man["conventions"]] + [""]
+    if man.get("inputs"):
+        L += ["## Inputs (read-only)", ""]
+        for k, v in man["inputs"].items():
+            if isinstance(v, dict):
+                L.append(f"- **{k}**: `{v.get('path', '')}`")
+                for kk, vv in v.items():
+                    if kk != "path":
+                        L.append(f"  - {kk}: {vv}")
+            else:
+                L.append(f"- **{k}**: {v}")
+        L.append("")
+    for step in sorted(man["steps"]):
+        st = man["steps"][step]
+        L += [f"## {step}", "", f"_updated {st.get('updated', '')}_", ""]
+        if st.get("params"):
+            L += ["**Parameters**", "", "```json", json.dumps(st["params"], indent=2, default=str), "```", ""]
+        if st.get("files"):
+            L += ["**Files**", "", "| file | description |", "|---|---|"]
+            L += [f"| `{k}` | {v} |" for k, v in st["files"].items()]
+            L.append("")
+        if st.get("notes"):
+            L += ["**Notes**", ""] + [f"- {n}" for n in st["notes"]] + [""]
+    with open(os.path.join(outdir, "README.md"), "w") as f:
+        f.write("\n".join(L))

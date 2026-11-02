@@ -1,0 +1,10 @@
+{
+  "_comment": "Paths via the oak-smb mount on Yandan's Mac (/Volumes/trc = /oak/stanford/groups/trc). On Sherlock copy this file and replace /Volumes/trc with /oak/stanford/groups/trc.",
+  "moving": "/Volumes/trc/data/Yandan/2P_Imaging/anat_templates/david_atlases/YS300YS500_subvolume41_meanbrain/template_syn2_channel_1_centred.nii",
+  "fixed": "/Volumes/trc/data/Yandan/2P_Imaging/anat_templates/david_atlases/JRC2018_FEMALE_2um_iso.nii.gz",
+  "labels_fullres": "/Volumes/trc/data/WBI_shared/anat_templates/20210315_jfrc2018_atlas_OL_improve.nii",
+  "labels_076": "/Volumes/trc/data/Yandan/2P_Imaging/anat_templates/david_atlases/jfrc_2018_rois_improve_reorient_transformed.nii",
+  "label_names_pickle": "/Volumes/trc/data/WBI_shared/anat_templates/20220425_explosion_plot_rois.pickle",
+  "outdir": "/Volumes/trc/data/Yandan/2P_Imaging/anat_templates/jrc_bridge/YS300YS500_meanbrain_to_JRC2018F",
+  "step1": {}
+}
