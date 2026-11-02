@@ -26,7 +26,7 @@ from skimage import exposure, filters, measure  # noqa: E402
 # --------------------------------------------------------------------------- config / IO
 
 PATH_KEYS = ("moving", "fixed", "labels_2um", "label_names_csv", "labels_fullres", "labels_076",
-             "label_names_pickle", "outdir", "landmarks")
+             "label_names_pickle", "outdir", "landmarks", "luke")
 
 
 def load_config(path):
@@ -298,3 +298,100 @@ def render_readme(outdir, man):
             L += ["**Notes**", ""] + [f"- {n}" for n in st["notes"]] + [""]
     with open(os.path.join(outdir, "README.md"), "w") as f:
         f.write("\n".join(L))
+
+
+# --------------------------------------------------------------------------- transforms
+# All affines are kept as 4x4 homogeneous matrices H mapping a FIXED physical point to a MOVING
+# physical point (ITK/ANTs forward-transform convention), with any ITK centre folded in.
+
+def flip_matrix(img, flips):
+    """H mapping flipped-image physical coords to original-image physical coords (origin 0)."""
+    H = np.eye(4)
+    for ax, f in enumerate(flips):
+        if f:
+            H[ax, ax] = -1.0
+            H[ax, 3] = (img.shape[ax] - 1) * img.spacing[ax]
+    return H
+
+
+def flip_image(img, flips):
+    a = img.numpy()
+    for ax, f in enumerate(flips):
+        if f:
+            a = np.flip(a, axis=ax)
+    return img.new_image_like(np.ascontiguousarray(a))
+
+
+def tx_to_h(tx):
+    p = np.asarray(tx.parameters, float)
+    A, t = p[:9].reshape(3, 3), p[9:12]
+    c = np.asarray(tx.fixed_parameters, float)
+    H = np.eye(4)
+    H[:3, :3] = A
+    H[:3, 3] = t + c - A @ c
+    return H
+
+
+def h_to_tx(H):
+    return ants.create_ants_transform(transform_type="AffineTransform", precision="double", dimension=3,
+                                      matrix=H[:3, :3], translation=H[:3, 3], center=np.zeros(3))
+
+
+def read_h(path):
+    return tx_to_h(ants.read_transform(path))
+
+
+def write_h(H, path):
+    ants.write_transform(h_to_tx(H), path)
+    return path
+
+
+def warp_h(H, moving, fixed, interp="linear"):
+    return ants.apply_ants_transform_to_image(h_to_tx(H), moving, fixed, interpolation=interp)
+
+
+def euler_h(pitch_deg, yaw_deg, roll_deg):
+    """Rotation about axis0 (pitch, L-R axis), axis1 (yaw, D-V axis), axis2 (roll, A-P axis)."""
+    a, b, c = np.deg2rad([pitch_deg, yaw_deg, roll_deg])
+    Rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    Ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+    Rz = np.array([[np.cos(c), -np.sin(c), 0], [np.sin(c), np.cos(c), 0], [0, 0, 1]])
+    return Rz @ Ry @ Rx
+
+
+def mask_centroid_um(img):
+    return np.argwhere(img.numpy() > 0).mean(0) * np.asarray(img.spacing)
+
+
+def registration_h(reg, moving, fixed, H_init=None, tol=0.01):
+    """4x4 H from an ants.registration result; verifies it reproduces reg['warpedmovout'] and folds in
+    H_init if ANTs did not collapse the initial transform into the written affine."""
+    H = np.eye(4)
+    for t in reg["fwdtransforms"]:  # ants applies the first-listed transform to the fixed point first
+        H = read_h(t) @ H
+    ref = reg["warpedmovout"].numpy()
+    scale = np.abs(ref).max() + 1e-9
+    if np.abs(warp_h(H, moving, fixed).numpy() - ref).mean() / scale <= tol:
+        return H
+    if H_init is not None:
+        H2 = H @ H_init
+        if np.abs(warp_h(H2, moving, fixed).numpy() - ref).mean() / scale <= tol:
+            return H2
+    raise RuntimeError("could not reproduce ants.registration output from its transforms")
+
+
+# --------------------------------------------------------------------------- similarity metrics
+
+def mutual_information(a, b, bins=32, pct=(0.5, 99.5)):
+    """MI (nats) and Studholme NMI of two 1-D samples; intensities clipped to percentiles."""
+    def q(x):
+        lo, hi = np.percentile(x, pct)
+        return np.clip(((x - lo) / (hi - lo + 1e-12) * (bins - 1)).astype(int), 0, bins - 1)
+    j = np.bincount(q(a) * bins + q(b), minlength=bins * bins).reshape(bins, bins).astype(float)
+    p = j / j.sum()
+    px, py = p.sum(1), p.sum(0)
+    nz = p > 0
+    hxy = -(p[nz] * np.log(p[nz])).sum()
+    hx = -(px[px > 0] * np.log(px[px > 0])).sum()
+    hy = -(py[py > 0] * np.log(py[py > 0])).sum()
+    return float(hx + hy - hxy), float((hx + hy) / hxy)

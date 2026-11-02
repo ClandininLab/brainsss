@@ -6,5 +6,13 @@
   "label_names_csv": "../../jrc_bridge_work/inputs/jrc2018f_neuropil_label_names.csv",
   "labels_source_note": "Built by step1 (db4fa5d) from WBI_shared/anat_templates/20210315_jfrc2018_atlas_OL_improve.nii (0.38 um, all-integer; header spacing 1.0 is wrong) by majority-vote downsampling onto the JRC2018_FEMALE_2um_iso grid; names from WBI_shared/anat_templates/20220425_explosion_plot_rois.pickle. Copied locally by Yandan.",
   "outdir": "../../jrc_bridge_work/YS300YS500_meanbrain_to_JRC2018F",
-  "step1": {}
+  "step1": {},
+  "step2": {
+    "required_flips": {
+      "fz": 1,
+      "fy": 0
+    },
+    "x_confirmed": false
+  },
+  "luke": "../../jrc_bridge_work/inputs/luke.nii"
 }
