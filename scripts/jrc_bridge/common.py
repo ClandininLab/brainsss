@@ -25,9 +25,18 @@ from skimage import exposure, filters, measure  # noqa: E402
 
 # --------------------------------------------------------------------------- config / IO
 
+PATH_KEYS = ("moving", "fixed", "labels_2um", "label_names_csv", "labels_fullres", "labels_076",
+             "label_names_pickle", "outdir", "landmarks")
+
+
 def load_config(path):
+    """JSON config; relative paths are resolved against the config file's directory."""
     with open(path) as f:
         cfg = json.load(f)
+    base = os.path.dirname(os.path.abspath(path))
+    for k in PATH_KEYS:
+        if cfg.get(k) and not os.path.isabs(cfg[k]):
+            cfg[k] = os.path.normpath(os.path.join(base, cfg[k]))
     return cfg
 
 
@@ -74,6 +83,25 @@ def clahe(img, kernel_um=10.0, clip=0.02, pct=(0.5, 99.5)):
     ks = [max(3, int(round(kernel_um / s))) for s in img.spacing]
     out = exposure.equalize_adapthist(arr, kernel_size=ks, clip_limit=clip).astype(np.float32)
     return img.new_image_like(out), ks
+
+
+def depth_normalise(img, axis=2, pct=99.0, smooth_um=2.0, smooth_planes=3.0, floor_frac=0.02):
+    """Per-plane intensity normalisation along `axis` (imaging depth).
+
+    Each plane is divided by the `pct` percentile of the (lightly smoothed) plane; the percentile
+    profile is Gaussian-smoothed across planes and floored at floor_frac * max so that nearly
+    empty end planes are not blown up. Returns (image, raw_profile, used_profile).
+    """
+    a = np.clip(img.numpy().astype(np.float32), 0, None)
+    sm = ndi.gaussian_filter(a, [smooth_um / s for s in img.spacing])
+    am = np.moveaxis(sm, axis, 0)
+    prof = np.array([np.percentile(p, pct) for p in am])
+    used = ndi.gaussian_filter1d(prof, smooth_planes, mode="nearest")
+    used = np.maximum(used, floor_frac * used.max())
+    shape = [1, 1, 1]
+    shape[axis] = -1
+    out = a / used.reshape(shape)
+    return img.new_image_like(out.astype(np.float32)), prof, used
 
 
 def brain_mask(img, smooth_um=4.0, method="otsu", close_um=8.0, scale=1.0, min_component_frac=0.05):

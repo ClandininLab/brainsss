@@ -1,0 +1,10 @@
+{
+  "_comment": "Local inputs/outputs (no Oak access). Relative paths resolve against this file's directory. For Sherlock or a rebuilt meanbrain, copy this file and change the paths.",
+  "moving": "../../jrc_bridge_work/inputs/template_syn2_channel_1_centred.nii",
+  "fixed": "../../jrc_bridge_work/inputs/JRC2018_FEMALE_2um_iso.nii.gz",
+  "labels_2um": "../../jrc_bridge_work/inputs/jrc2018f_neuropil_labels_2um.nii.gz",
+  "label_names_csv": "../../jrc_bridge_work/inputs/jrc2018f_neuropil_label_names.csv",
+  "labels_source_note": "Built by step1 (db4fa5d) from WBI_shared/anat_templates/20210315_jfrc2018_atlas_OL_improve.nii (0.38 um, all-integer; header spacing 1.0 is wrong) by majority-vote downsampling onto the JRC2018_FEMALE_2um_iso grid; names from WBI_shared/anat_templates/20220425_explosion_plot_rois.pickle. Copied locally by Yandan.",
+  "outdir": "../../jrc_bridge_work/YS300YS500_meanbrain_to_JRC2018F",
+  "step1": {}
+}
