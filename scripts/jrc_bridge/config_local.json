@@ -14,5 +14,9 @@
     },
     "x_confirmed": false
   },
-  "luke": "../../jrc_bridge_work/inputs/luke.nii"
+  "luke": "../../jrc_bridge_work/inputs/luke.nii",
+  "step5": {
+    "expected_fx": "fx1",
+    "moving_axis0_toward": "R"
+  }
 }
