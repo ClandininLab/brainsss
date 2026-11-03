@@ -246,7 +246,7 @@ def load_manifest(outdir):
 
 
 def update_manifest(outdir, step, params=None, files=None, notes=None, inputs=None,
-                    title=None, conventions=None):
+                    title=None, conventions=None, status=None):
     man = load_manifest(outdir)
     if title:
         man["title"] = title
@@ -254,6 +254,8 @@ def update_manifest(outdir, step, params=None, files=None, notes=None, inputs=No
         man["inputs"].update(inputs)
     if conventions:
         man["conventions"] = conventions
+    if status:
+        man["status"] = status
     st = man["steps"].setdefault(step, {})
     st["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
     if params is not None:
@@ -272,6 +274,9 @@ def render_readme(outdir, man):
     L = [f"# {man.get('title') or os.path.basename(outdir.rstrip('/'))}", ""]
     L += ["Generated from `manifest.json` by `scripts/jrc_bridge` (branch `atlas-registration`). "
           "Regenerated after every step; edit the code, not this file.", ""]
+    if man.get("status"):
+        s = man["status"]
+        L += [f"## Status: {s.get('level', '')}", ""] + [f"- {x}" for x in s.get("lines", [])] + [""]
     if man.get("conventions"):
         L += ["## Conventions", ""] + [f"- {c}" for c in man["conventions"]] + [""]
     if man.get("inputs"):

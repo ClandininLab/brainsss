@@ -12,7 +12,7 @@
       "fz": 1,
       "fy": 0
     },
-    "x_confirmed": false
+    "x_confirmed": true
   },
   "luke": "../../jrc_bridge_work/inputs/luke.nii",
   "step5": {
