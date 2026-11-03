@@ -78,13 +78,14 @@ def name_regions(ax, lab2, ids_by_key, cols, fontsize=13):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
-    ap.add_argument("--run", default="withOL_fx1")
+    ap.add_argument("--run", default=None, help="step-4 run (default: the chosen bridge, bridge_CHOSEN.json)")
     ap.add_argument("--mask", default="meanbrain_brainmask_2um_withOL.nii.gz",
                     help="meanbrain brain mask the fills are clipped to (default: Li mask incl. the optic lobes, from "
                          "optic_coverage_check.py; meanbrain_brainmask_2um.nii.gz = step-1 Otsu mask)")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     out = cfg["outdir"]
+    a.run = a.run or C.chosen_run(out)
     o = lambda n: os.path.join(out, n)  # noqa: E731
     names = {int(r["id"]): r["name"] for r in csv.DictReader(open(o("jrc2018f_neuropil_label_names.csv")))}
     mb = C._norm(ants.image_read(o("meanbrain_2um_depthnorm.nii.gz")).numpy(), (1, 99.7))

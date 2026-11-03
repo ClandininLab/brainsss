@@ -53,10 +53,11 @@ def coverage(a, lab, ids, masks, dist_out):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
-    ap.add_argument("--run", default="withOL_fx1")
+    ap.add_argument("--run", default=None, help="step-4 run (default: the chosen bridge, bridge_CHOSEN.json)")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     out = cfg["outdir"]
+    a.run = a.run or C.chosen_run(out)
     o = lambda n: os.path.join(out, n)  # noqa: E731
     names = {int(r["id"]): r["name"] for r in csv.DictReader(open(o("jrc2018f_neuropil_label_names.csv")))}
     inv = {n: i for i, n in names.items()}

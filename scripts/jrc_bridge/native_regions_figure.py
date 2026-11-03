@@ -131,13 +131,14 @@ def table(items):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
-    ap.add_argument("--run", default="withOL_fx1")
+    ap.add_argument("--run", default=None, help="step-4 run (default: the chosen bridge, bridge_CHOSEN.json)")
     ap.add_argument("--tmpl-mask", default="meanbrain_brainmask_2um_withOL.nii.gz",
                     help="meanbrain brain mask (in outdir); the default includes the optic lobes "
                          "(optic_coverage_check.py); meanbrain_brainmask_2um.nii.gz is the step-1 Otsu mask")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     out = cfg["outdir"]
+    a.run = a.run or C.chosen_run(out)
     o = lambda n: os.path.join(out, n)  # noqa: E731
 
     l2, lab_l, mask_l = luke_inputs(cfg, o)

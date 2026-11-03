@@ -375,6 +375,43 @@ def mask_centroid_um(img):
     return np.argwhere(img.numpy() > 0).mean(0) * np.asarray(img.spacing)
 
 
+def parse_run(run):
+    """'withOL_fx1' -> ('withOL', 'fx1', 'fx1', ''); 'withOL_fx1_Otsu_s2' -> ('withOL', 'fx1_Otsu_s2', 'fx1',
+    '_Otsu_s2'). Returns (mask version, file tag used by steps 3/4, base x tag, variant suffix)."""
+    mask_ver, tag = run.split("_", 1)
+    fx, _, var = tag.partition("_")
+    return mask_ver, tag, fx, f"_{var}" if var else ""
+
+
+def chosen_run(outdir, default="withOL_fx1"):
+    """Run recorded in bridge_CHOSEN.json (finalise_bridge.py), else `default`."""
+    p = os.path.join(outdir, "bridge_CHOSEN.json")
+    return json.load(open(p))["run"] if os.path.exists(p) else default
+
+
+QC_GATE = {"regions": ["MED_L", "MED_R", "LP_L", "LP_R"], "min_inside": 0.5,
+           "mask": "meanbrain_brainmask_2um_withOL.nii.gz"}
+
+
+def qc_gate(outdir, run):
+    """Optic-lobe QC gate: fraction of each pulled-back MED/LP (per side) inside the Li brain mask (which contains
+    the optic lobes) must be >= QC_GATE['min_inside']. Catches runs that converge with the optic lobes off the
+    tissue (seen in 2 of 6 seeded runs; Jacobian and peak scores did not flag them reliably).
+    Needs jrc_labels_in_meanbrain_<run>.nii.gz. Returns {'pass', 'inside': {region: frac}, 'failed': [...]}."""
+    import csv
+    o = lambda n: os.path.join(outdir, n)  # noqa: E731
+    inv = {r["name"]: int(r["id"]) for r in csv.DictReader(open(o("jrc2018f_neuropil_label_names.csv")))}
+    lab = np.rint(ants.image_read(o(f"jrc_labels_in_meanbrain_{run}.nii.gz")).numpy()).astype(np.int32)
+    mask = ants.image_read(o(QC_GATE["mask"])).numpy() > 0
+    inside = {}
+    for nm in QC_GATE["regions"]:
+        r = lab == inv[nm]
+        inside[nm] = round(float((r & mask).sum() / r.sum()), 3) if r.any() else 0.0
+    failed = [nm for nm, v in inside.items() if v < QC_GATE["min_inside"]]
+    return {"pass": not failed, "inside": inside, "failed": failed, "threshold": QC_GATE["min_inside"],
+            "mask": QC_GATE["mask"]}
+
+
 def register(fixed, moving, random_seed, **kw):
     """ants.registration with a real random seed.
 

@@ -261,7 +261,6 @@ def main():
     lab = lab_img.numpy().astype(np.uint8)
     movc = ants.image_read(o("meanbrain_2um_clahe.nii.gz"))
     movd = ants.image_read(o("meanbrain_2um_depthnorm.nii.gz"))
-    mt = ants.image_read(o("meanbrain_brainmask_trimmed_2um.nii.gz")).numpy() > 0
     s1 = json.load(open(o("params_step1.json")))
     jrc_tags = C.lr_tags(s1["labels"]["jrc_axis0_toward_by_labels"])
     mov_tags = C.lr_tags(P.get("moving_axis0_toward", "R"))  # template author: axis0 -> fly right
@@ -269,13 +268,13 @@ def main():
     files, summary = dict(man.get("files", {})), dict(man.get("params", {}).get("runs", {}))
 
     for run in a.run:
-        mask_ver, fx = run.split("_")
+        mask_ver, tag, fx, var = C.parse_run(run)        # tag = fx (+ _variant): suffix of steps 2-4 files
+        mt = ants.image_read(o(f"meanbrain_brainmask_trimmed_2um{var}.nii.gz")).numpy() > 0
         expected = "  [EXPECTED x: x-flip]" if fx == expected_fx else ("  [x NOT expected]" if expected_fx else "")
-        init_id = f"B_{fx}"
-        H0 = C.read_h(o(f"init_affine_B_via_luke_{fx}.txt"))
+        H0 = C.read_h(o(f"init_affine_B_via_luke_{tag}.txt"))
         Ha = C.read_h(o(f"affine_stage_{run}.txt"))
         comp, icomp = o(f"Composite_{run}.h5"), o(f"InverseComposite_{run}.h5")
-        stages = [("init", ants.image_read(o(f"meanbrain_in_jrc_init_{fx}.nii.gz")).numpy()),
+        stages = [("init", ants.image_read(o(f"meanbrain_in_jrc_init_{tag}.nii.gz")).numpy()),
                   ("affine", ants.image_read(o(f"meanbrain_in_jrc_affine_{run}.nii.gz")).numpy()),
                   ("SyN", ants.image_read(o(f"meanbrain_in_jrc_syn_{run}.nii.gz")).numpy())]
         files.update(stage_figs(out, run, fix, stages, lab, jrc_tags, expected))
@@ -288,7 +287,7 @@ def main():
         files.update(outline_figs(out, run, movd.numpy(), lab_mb, mov_tags, expected))
         # jacobian
         field, linear, parts = split_composite(comp)
-        crop_mask = ants.image_read(o(f"jrc_mask_crop_{mask_ver}_{fx}.nii.gz"))
+        crop_mask = ants.image_read(o(f"jrc_mask_crop_{mask_ver}_{tag}.nii.gz"))
         jac, det = jacobian_stats(field, crop_mask)
         files.update(jac_fig(out, run, det, crop_mask, expected))
         # edge alignment of pulled-back outlines (affine-only labels for comparison)
@@ -323,7 +322,7 @@ def main():
         "fx0 runs are kept for comparison. Not finalised (--choose) pending review.",
         "**Open question:** this conflicts with the Brezovec luke->JRC chain (20230117_warp_all_raw_data_to_FDA.py: "
         "z-flip only, no x-flip). Either luke.nii and the meanbrain differ in x convention, or the Brezovec chain is "
-        "mirrored. B1 (meanbrain->luke) marginally preferred no x-flip (r 0.362 vs 0.358), which is not decisive.",
+        "mirrored. (B1 r for fx0 vs fx1 is not evidence either way: it varies 0.27-0.37 between seeds.)",
         "Edge-alignment ratio = mean meanbrain gradient magnitude on a group's pulled-back boundary / mean in the brain; "
         ">1 means the outline sits on intensity edges. Auxiliary only; judge by the outline images.",
     ]

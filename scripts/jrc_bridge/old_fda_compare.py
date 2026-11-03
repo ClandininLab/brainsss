@@ -225,7 +225,7 @@ def new_in_jrc(cfg, fix, o, run):
 
 def score(cfg, P, out, o):
     import csv
-    run = P.get("run", "withOL_fx1")
+    run = P.get("run") or C.chosen_run(out)
     fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
     lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
     brain = ants.image_read(o("jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
@@ -282,7 +282,7 @@ def score(cfg, P, out, o):
 def slide(cfg, P, out, o):
     from matplotlib import patheffects as pe  # noqa: F401
     from slide_figure import GROUPS as G, SHOW, outlines
-    run = P.get("run", "withOL_fx1")
+    run = P.get("run") or C.chosen_run(out)
     fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
     lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
     jm = ants.image_read(o("jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
