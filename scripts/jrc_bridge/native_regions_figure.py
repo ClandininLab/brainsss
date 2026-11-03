@@ -6,7 +6,8 @@ pulled back onto it, plus a per-region table (fraction inside the template's bra
 Old: luke.nii at 2 um (anti-aliased, as in step 2), JRC labels pulled back through the lab's affine-only bridge:
      luke point -> JRC point = inverse(Hflip_luke @ H_B2) (B2 = Brezovec recipe, recomputed in step 2; Hflip_luke =
      her z-flip), nearest neighbour.
-New: our meanbrain at 2 um with jrc_labels_in_meanbrain_<run> (affine + SyN, step 5).
+New: our meanbrain at 2 um with jrc_labels_in_meanbrain_<run> (affine + SyN, step 5); brain mask
+     meanbrain_brainmask_2um_withOL (Li, includes the optic lobes; from optic_coverage_check.py) unless --tmpl-mask.
 Both: depth-normalised with the same function (common.depth_normalise, defaults) and per-panel contrast; 4 coronal
 levels = planes of maximal cross-section of AL, MB lobes, EB, LP in each template's own pulled-back labels; same 7
 outlined regions and colours as slide_bridge_withOL_fx1; fly's left on the left (axis0 -> R per both headers;
@@ -49,10 +50,10 @@ def luke_inputs(cfg, o):
     return l2, np.rint(lab.numpy()).astype(np.uint8), mask
 
 
-def new_inputs(o, run):
+def new_inputs(o, run, mask_name):
     mb = ants.image_read(o("meanbrain_2um_stripped.nii.gz"))
     lab = np.rint(ants.image_read(o(f"jrc_labels_in_meanbrain_{run}.nii.gz")).numpy()).astype(np.uint8)
-    mask = ants.image_read(o("meanbrain_brainmask_2um.nii.gz")).numpy() > 0
+    mask = ants.image_read(o(mask_name)).numpy() > 0
     return mb, lab, mask
 
 
@@ -131,13 +132,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
     ap.add_argument("--run", default="withOL_fx1")
+    ap.add_argument("--tmpl-mask", default="meanbrain_brainmask_2um_withOL.nii.gz",
+                    help="meanbrain brain mask (in outdir); the default includes the optic lobes "
+                         "(optic_coverage_check.py); meanbrain_brainmask_2um.nii.gz is the step-1 Otsu mask")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     out = cfg["outdir"]
     o = lambda n: os.path.join(out, n)  # noqa: E731
 
     l2, lab_l, mask_l = luke_inputs(cfg, o)
-    mb, lab_m, mask_m = new_inputs(o, a.run)
+    mb, lab_m, mask_m = new_inputs(o, a.run, a.tmpl_mask)
     disp = {"old": C._norm(C.depth_normalise(l2)[0].numpy(), (1, 99.7)),
             "new": C._norm(C.depth_normalise(mb)[0].numpy(), (1, 99.7))}
     note = ("Native template space; JRC2018F outlines pulled back; depth-normalised, per-panel contrast; "
@@ -156,7 +160,7 @@ def main():
         print(r)
     print("planes", p_old, p_new)
     C.update_manifest(out, "step12_native_regions", params={"run": a.run, "planes_axis2": {**p_old, **p_new},
-                                                            "table": rows},
+                                                            "tmpl_mask": a.tmpl_mask, "table": rows},
                       files={"old_FDA_regions.png": "Luke (old FDA) native, JRC regions pulled back through the inverse "
                                                     "of the affine-only luke->JRC bridge (B2 + z-flip); 4 levels; +pdf.",
                              "new_template_regions.png": f"Our meanbrain native with jrc_labels_in_meanbrain_{a.run} "
@@ -168,8 +172,9 @@ def main():
                              "native_regions_table.csv": "Per region and pooled central/optic, old vs new: fraction of the "
                                                          "pulled-back region inside the template's brain mask, edge "
                                                          "score, shift-peak control, edge coverage."},
-                      notes=["Brain masks: luke_brainmask_2um (step 2) and meanbrain_brainmask_2um (step 1, untrimmed; "
-                             "step 5 used the FOV-trimmed mask, so its inside fractions are lower).",
+                      notes=[f"Brain masks: luke_brainmask_2um (step 2) and {a.tmpl_mask} for the meanbrain. The step-1 "
+                             "Otsu mask (meanbrain_brainmask_2um) cuts through the dim but present medulla and lobula "
+                             "plate (optic_coverage_check.py), so the default is the Li mask that includes them.",
                              "Luke L/R: its header says axis0 -> R like the meanbrain, but the lab's B2 bridge has no "
                              "x-flip while ours does; the luke L/R tags are from the header only (open handedness "
                              "question, see step 5)."])
