@@ -15,6 +15,8 @@
     "x_confirmed": true
   },
   "luke": "../../jrc_bridge_work/inputs/luke.nii",
+  "old_fda_in_jrc": "../../jrc_bridge_work/inputs/20220301_luke_2_jfrc_affine_zflip_2umiso.nii",
+  "old_fda_note": "Lab's old FDA (luke) after Brezovec's z-flip + affine, on the JRC2018F 2 um grid (the version the lab pipeline used). Header is identity/1 um; the array is on the JRC 2 um grid.",
   "step5": {
     "expected_fx": "fx1",
     "moving_axis0_toward": "R"

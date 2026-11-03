@@ -26,7 +26,7 @@ from skimage import exposure, filters, measure  # noqa: E402
 # --------------------------------------------------------------------------- config / IO
 
 PATH_KEYS = ("moving", "fixed", "labels_2um", "label_names_csv", "labels_fullres", "labels_076",
-             "label_names_pickle", "outdir", "landmarks", "luke")
+             "label_names_pickle", "outdir", "landmarks", "luke", "old_fda_in_jrc")
 
 
 def load_config(path):
