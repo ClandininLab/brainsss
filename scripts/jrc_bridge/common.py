@@ -247,6 +247,13 @@ def load_manifest(outdir):
 
 def update_manifest(outdir, step, params=None, files=None, notes=None, inputs=None,
                     title=None, conventions=None, status=None):
+    import fcntl
+    with open(os.path.join(outdir, ".manifest.lock"), "w") as lk:   # parallel runs: serialise read-modify-write
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return _update_manifest(outdir, step, params, files, notes, inputs, title, conventions, status)
+
+
+def _update_manifest(outdir, step, params, files, notes, inputs, title, conventions, status):
     man = load_manifest(outdir)
     if title:
         man["title"] = title
@@ -366,6 +373,21 @@ def euler_h(pitch_deg, yaw_deg, roll_deg):
 
 def mask_centroid_um(img):
     return np.argwhere(img.numpy() > 0).mean(0) * np.asarray(img.spacing)
+
+
+def register(fixed, moving, random_seed, **kw):
+    """ants.registration with a real random seed.
+
+    ANTsPy 0.6.x has no random_seed parameter: ants.registration(random_seed=...) is swallowed by **kwargs and
+    antsRegistration runs unseeded (random metric sampling differs between runs). The seed only reaches
+    antsRegistration through ants.config._random_seed, set here for this call.
+    """
+    old = ants.config._random_seed
+    ants.config._random_seed = int(random_seed)
+    try:
+        return ants.registration(fixed, moving, **kw)
+    finally:
+        ants.config._random_seed = old
 
 
 def registration_h(reg, moving, fixed, H_init=None, tol=0.01):

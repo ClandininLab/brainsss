@@ -86,7 +86,7 @@ def repro(cfg, P, out, o):
            "support_dice_(>0)": round(float(2 * ((oa > 0) & (ua > 0)).sum() / ((oa > 0).sum() + (ua > 0).sum())), 4)}
     # residual: affine of ours onto old (fixed = old). H maps old-grid points to ours-grid points.
     tmp = o("_tmp_repro_")
-    reg = ants.registration(old, ours, type_of_transform="Affine", random_seed=P["random_seed"], outprefix=tmp)
+    reg = C.register(old, ours, type_of_transform="Affine", random_seed=P["random_seed"], outprefix=tmp)
     H = C.registration_h(reg, ours, old)
     for f in os.listdir(out):
         if f.startswith("_tmp_repro_"):

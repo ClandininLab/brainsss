@@ -65,7 +65,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
     ap.add_argument("--init", action="append", required=True, help="initial transform id, e.g. B_fx0 (repeatable)")
+    ap.add_argument("--variant", default="", help="use the step-2 variant files (trimmed mask, init) suffixed "
+                                                  "_<variant>; outputs are suffixed _<fx>_<variant>")
     a = ap.parse_args()
+    v = f"_{a.variant}" if a.variant else ""
     cfg = C.load_config(a.config)
     P = dict(DEFAULTS, **cfg.get("step3", {}))
     out = cfg["outdir"]
@@ -73,7 +76,7 @@ def main():
 
     fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
     lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
-    mt = ants.image_read(o("meanbrain_brainmask_trimmed_2um.nii.gz"))
+    mt = ants.image_read(o(f"meanbrain_brainmask_trimmed_2um{v}.nii.gz"))
     names = {}
     with open(o("jrc2018f_neuropil_label_names.csv")) as f:
         for r in csv.DictReader(f):
@@ -86,8 +89,9 @@ def main():
     params = dict(man.get("params", {}), **{k: v for k, v in P.items() if k != "init_files"})
 
     for init in a.init:
-        tag = init.split("_", 1)[1]                      # fx0 / fx1
-        H = C.read_h(o(P["init_files"][init]))
+        tag = init.split("_", 1)[1] + v                  # fx0 / fx1 (+ _variant)
+        H = C.read_h(o(P["init_files"][init].replace(".txt", f"{v}.txt")))
+        init = init + v
         fov = C.warp_h(H, mt, fix, "nearestNeighbor").numpy() > 0.5
         C.write(fix.new_image_like(fov.astype(np.float32)), o(f"invivo_fov_in_jrc_{tag}.nii.gz"))
         rows, keep, dropped = [], [], []

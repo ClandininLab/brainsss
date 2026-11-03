@@ -4,7 +4,7 @@ outlines on the depth-normalised meanbrain; 6 coronal planes (anterior -> poster
     python atlas_overview.py --config config_local.json [--run withOL_fx1]
 
 One colour per region, shared by its L/R pair (key regions keep the colours of the slide figures). Fills are
-clipped to the meanbrain brain mask. ~12 key regions are named once each (in the coronal plane where they are
+clipped to the meanbrain brain mask (--mask; default the Li mask that includes the optic lobes). ~12 key regions are named once each (in the coronal plane where they are
 largest, both sides). Fly's left on the left (meanbrain axis0 -> R, confirmed by the template's author).
 Writes atlas_overview_<run>.png/.pdf.
 """
@@ -79,13 +79,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
     ap.add_argument("--run", default="withOL_fx1")
+    ap.add_argument("--mask", default="meanbrain_brainmask_2um_withOL.nii.gz",
+                    help="meanbrain brain mask the fills are clipped to (default: Li mask incl. the optic lobes, from "
+                         "optic_coverage_check.py; meanbrain_brainmask_2um.nii.gz = step-1 Otsu mask)")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     out = cfg["outdir"]
     o = lambda n: os.path.join(out, n)  # noqa: E731
     names = {int(r["id"]): r["name"] for r in csv.DictReader(open(o("jrc2018f_neuropil_label_names.csv")))}
     mb = C._norm(ants.image_read(o("meanbrain_2um_depthnorm.nii.gz")).numpy(), (1, 99.7))
-    mask = ants.image_read(o("meanbrain_brainmask_2um.nii.gz")).numpy() > 0
+    mask = ants.image_read(o(a.mask)).numpy() > 0
     lab = np.rint(ants.image_read(o(f"jrc_labels_in_meanbrain_{a.run}.nii.gz")).numpy()).astype(np.int32)
     lab[~mask] = 0
     cols = palette(names)
@@ -154,7 +157,8 @@ def main():
     ax.axis("off")
     fig.suptitle(TITLE, color="white", fontsize=28, y=0.985)
     fig.text(0.99, 0.003, f"JRC2018F neuropils pulled back via the {a.run} bridge (affine+SyN), clipped to the meanbrain "
-             "brain mask; same colour for L/R pairs", color="#aaaaaa", fontsize=12, ha="right", va="bottom")
+             "brain mask (incl. optic lobes); same colour for L/R pairs", color="#aaaaaa", fontsize=12, ha="right",
+             va="bottom")
     png, pdf = o(f"atlas_overview_{a.run}.png"), o(f"atlas_overview_{a.run}.pdf")
     fig.savefig(png, dpi=200, facecolor="black")
     fig.savefig(pdf, facecolor="black")
@@ -164,7 +168,7 @@ def main():
                       files={os.path.basename(png): "Atlas overview: all pulled-back JRC2018F neuropils as fills + thin "
                                                     "outlines on the depth-normalised meanbrain; 6 coronal (A->P), 1 "
                                                     "horizontal, 1 sagittal; key regions named; +pdf."},
-                      notes=["Fills clipped to meanbrain_brainmask_2um. Key regions named once (coronal plane of largest "
+                      notes=[f"Fills clipped to {a.mask}. Key regions named once (coronal plane of largest "
                              "area). Colours: one per region, shared by L/R pairs; key regions as in the slide figures."])
     print(png, zs, y, x)
 

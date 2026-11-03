@@ -72,6 +72,12 @@ def parse():
     ap.add_argument("--routes", default="A,B")
     ap.add_argument("--choose", default=None, help="candidate id to finalise (A_fx0, A_fx1, B_fx0, B_fx1)")
     ap.add_argument("--reason", default="")
+    ap.add_argument("--variant", default=None,
+                    help="recompute route B only (B1 with --variant-mask, B2 reused) into files suffixed _<variant>")
+    ap.add_argument("--variant-mask", default="meanbrain_brainmask_2um.nii.gz",
+                    help="meanbrain brain mask (in outdir) for --variant")
+    ap.add_argument("--seed", type=int, default=None, help="override random_seed (registrations are seeded via "
+                    "C.register; bit-reproducible only with ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1)")
     return ap.parse_args()
 
 
@@ -172,7 +178,7 @@ def route_A(fix, movc, mmask_t, region, P, out, log):
         os.makedirs(tmp, exist_ok=True)
         for i, d in enumerate(picked):
             init = C.write_h(d["H"], os.path.join(tmp, f"start_fx{fx}_{i}.mat"))
-            reg = ants.registration(fix, mf_masked, type_of_transform="Similarity", initial_transform=[init],
+            reg = C.register(fix, mf_masked, type_of_transform="Similarity", initial_transform=[init],
                                     aff_metric="mattes", aff_sampling=P["A_refine_sampling"],
                                     aff_iterations=tuple(P["A_refine_iterations"]),
                                     aff_shrink_factors=tuple(P["A_refine_shrink"]),
@@ -192,6 +198,90 @@ def route_A(fix, movc, mmask_t, region, P, out, log):
 
 # --------------------------------------------------------------------------- route B
 
+def luke_b1_inputs(cfg, P):
+    """luke.nii header-stripped (native), its 2 um CLAHE (B1 fixed image) and brain mask."""
+    larr = np.asarray(nib.load(cfg["luke"]).dataobj).squeeze().astype(np.float32)
+    luke_native = ants.from_numpy(larr, origin=(0., 0., 0.), spacing=tuple(P["luke_spacing"]), direction=np.eye(3))
+    luke2 = C.antialias_resample(luke_native, (2.0,) * 3)
+    luke2 = luke2.new_image_like(np.clip(luke2.numpy(), 0, None))
+    lukec, _ = C.clahe(luke2, 10.0, 0.02)
+    lukd, _, _ = C.depth_normalise(luke2)
+    lmask, _ = C.brain_mask(lukd, 4.0, "otsu", 8.0, min_component_frac=1.0)
+    return luke_native, lukec, lmask
+
+
+def b1_affine(lukec, lmask, movc, mmask_t, fx, P, out, tag):
+    """B1: meanbrain -> luke (2 um, CLAHE both, masked Mattes affine; moving mask = mmask_t) for one x-flip.
+    Returns H1 (luke -> meanbrain point map, flip folded in) and B1 scores."""
+    o = lambda n: os.path.join(out, n)  # noqa: E731
+    flips = (fx, 0, 0)
+    Hf = C.flip_matrix(movc, flips)
+    mf = C.flip_image(movc, flips)
+    mmf = C.flip_image(mmask_t, flips)
+    H0 = np.eye(4)
+    H0[:3, 3] = C.mask_centroid_um(mmf) - C.mask_centroid_um(lmask)
+    pre = f"_tmp_B1{tag}_fx{fx}_"
+    init = C.write_h(H0, o(pre + "init.mat"))
+    reg1 = C.register(lukec, mf, type_of_transform="Affine", initial_transform=[init],
+                             aff_metric="mattes", aff_iterations=tuple(P["B1_iterations"]),
+                             aff_shrink_factors=(4, 2, 1), aff_smoothing_sigmas=(2, 1, 0),
+                             mask=lmask, moving_mask=mmf, random_seed=P["random_seed"], outprefix=o(pre))
+    H1 = Hf @ C.registration_h(reg1, mf, lukec, H0)          # luke -> meanbrain
+    for f in os.listdir(out):
+        if f.startswith(pre):
+            os.remove(o(f))
+    lm = lmask.numpy() > 0
+    w = C.warp_h(H1, movc, lukec).numpy()
+    wm = C.warp_h(H1, mmask_t, lukec, "nearestNeighbor").numpy() > 0.5
+    r = float(np.corrcoef(lukec.numpy()[lm], w[lm])[0, 1])
+    mi, nmi = C.mutual_information(lukec.numpy()[lm], (w * wm)[lm], P["mi_bins"])
+    return dict(H1=H1, b1_pearson=round(r, 4), b1_nmi=round(nmi, 5), b1_mi=round(mi, 5),
+                b1_det=round(float(np.linalg.det(H1[:3, :3])), 4), b1_warp=w)
+
+
+def variant_B(cfg, P, out, variant, mask_file, log):
+    """Recompute route B's B1 (fx0, fx1) with a different meanbrain brain mask, reusing the stored B2; everything
+    else as in route B. Writes meanbrain_brainmask_trimmed_2um_<v>, B1_..._fx<k>_<v>.txt,
+    init_affine_B_via_luke_fx<k>_<v>.txt, init_route_scores_<v>.csv. Nothing of the main run is overwritten."""
+    o = lambda n: os.path.join(out, n)  # noqa: E731
+    v = "_" + variant
+    fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
+    movc = ants.image_read(o("meanbrain_2um_clahe.nii.gz"))
+    mmask = ants.image_read(o(mask_file))
+    lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
+    mt = trimmed_moving_mask(mmask, cfg["moving"], movc, P)
+    mmask_t = mmask.new_image_like(mt.astype(np.float32))
+    C.write(mmask_t, o(f"meanbrain_brainmask_trimmed_2um{v}.nii.gz"))
+    H2 = C.read_h(o("B2_luke_zflip_to_jrc_affine_brezovec.txt"))
+    luke_native, lukec, lmask = luke_b1_inputs(cfg, P)
+    Hflip_l = C.flip_matrix(luke_native, (0, 0, 1))
+    scorer = Scorer(fix, neuropil_mask(lab, fix.spacing, P), P)
+    rows, files = [], {}
+    for fx in (0, 1):
+        d = b1_affine(lukec, lmask, movc, mmask_t, fx, P, out, v)
+        H = d["H1"] @ Hflip_l @ H2
+        C.write_h(d["H1"], o(f"B1_meanbrain_to_luke_affine_fx{fx}{v}.txt"))
+        C.write_h(H, o(f"init_affine_B_via_luke_fx{fx}{v}.txt"))
+        sc = score_full(scorer, H, movc * mmask_t, mmask_t)
+        rows.append(dict(candidate=f"B_fx{fx}{v}", fx=fx, **sc, det=round(float(np.linalg.det(H[:3, :3])), 4),
+                         b1_pearson=d["b1_pearson"], b1_nmi=d["b1_nmi"], b1_det=d["b1_det"], mask=mask_file))
+        log(f"[{variant}] B fx{fx}: {sc}; B1 pearson {d['b1_pearson']} nmi {d['b1_nmi']} det {d['b1_det']}")
+        files[f"init_affine_B_via_luke_fx{fx}{v}.txt"] = (f"Variant {variant}: route-B init with B1 recomputed using "
+                                                          f"{mask_file} (trimmed) as moving mask; B2 reused.")
+        files[f"B1_meanbrain_to_luke_affine_fx{fx}{v}.txt"] = f"Variant {variant}: B1, fx={fx}."
+    with open(o(f"init_route_scores{v}.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    files[f"meanbrain_brainmask_trimmed_2um{v}.nii.gz"] = f"Variant {variant}: {mask_file} minus the FOV-edge margin."
+    files[f"init_route_scores{v}.csv"] = f"Variant {variant}: route-B scores (same scoring as init_route_scores.csv)."
+    C.update_manifest(out, f"step2_variant{v}", params={"variant": variant, "brain_mask": mask_file, "scores": rows,
+                                                        "random_seed": P["random_seed"],
+                                                        "itk_threads": P["itk_threads"]},
+                      files=files, notes=[f"Route B recomputed with brain mask {mask_file} (B1 moving mask and "
+                                          "scoring); B2 reused from the main run. Main-run files untouched."])
+
+
 def route_B(cfg, fix, movc, mmask_t, P, out, log):
     o = lambda n: os.path.join(out, n)  # noqa: E731
     lsp = tuple(P["luke_spacing"])
@@ -201,7 +291,7 @@ def route_B(cfg, fix, movc, mmask_t, P, out, log):
     lflip.set_spacing(lsp)
     l_low = ants.resample_image(lflip, tuple(P["B2_lowres_voxels"]), use_voxels=True)  # default interp (NN)
     t0 = time.time()
-    reg2 = ants.registration(fix, l_low, type_of_transform="Affine", random_seed=P["random_seed"],
+    reg2 = C.register(fix, l_low, type_of_transform="Affine", random_seed=P["random_seed"],
                              outprefix=o("_tmp_B2_"))
     H2 = C.registration_h(reg2, l_low, fix)
     C.write_h(H2, o("B2_luke_zflip_to_jrc_affine_brezovec.txt"))
@@ -209,45 +299,17 @@ def route_B(cfg, fix, movc, mmask_t, P, out, log):
         if os.path.exists(f) and "_tmp_B2_" in f:
             os.remove(f)
     log(f"B2 luke->JRC (Brezovec recipe) in {time.time() - t0:.0f}s; lowres spacing {np.round(l_low.spacing, 4)}")
-    luke_native = ants.from_numpy(larr, origin=(0., 0., 0.), spacing=lsp, direction=np.eye(3))
+    luke_native, lukec, lmask = luke_b1_inputs(cfg, P)
     Hflip_l = C.flip_matrix(luke_native, (0, 0, 1))   # z-flipped luke coords -> luke coords
-    # ---- B1: meanbrain -> luke (2 um, CLAHE both, masked Mattes affine), fx 0/1
-    luke2 = C.antialias_resample(luke_native, (2.0,) * 3)
-    luke2 = luke2.new_image_like(np.clip(luke2.numpy(), 0, None))
-    lukec, _ = C.clahe(luke2, 10.0, 0.02)
-    lukd, _, _ = C.depth_normalise(luke2)
-    lmask, _ = C.brain_mask(lukd, 4.0, "otsu", 8.0, min_component_frac=1.0)
     C.write(lukec, o("luke_2um_clahe.nii.gz"))
     C.write(lmask, o("luke_brainmask_2um.nii.gz"))
-    lm = lmask.numpy() > 0
     out_B = {}
     for fx in (0, 1):
-        flips = (fx, 0, 0)
-        Hf = C.flip_matrix(movc, flips)
-        mf = C.flip_image(movc, flips)
-        mmf = C.flip_image(mmask_t, flips)
-        H0 = np.eye(4)
-        H0[:3, 3] = C.mask_centroid_um(mmf) - C.mask_centroid_um(lmask)
-        init = C.write_h(H0, o(f"_tmp_B1_init_fx{fx}.mat"))
-        reg1 = ants.registration(lukec, mf, type_of_transform="Affine", initial_transform=[init],
-                                 aff_metric="mattes", aff_iterations=tuple(P["B1_iterations"]),
-                                 aff_shrink_factors=(4, 2, 1), aff_smoothing_sigmas=(2, 1, 0),
-                                 mask=lmask, moving_mask=mmf, random_seed=P["random_seed"],
-                                 outprefix=o(f"_tmp_B1_fx{fx}_"))
-        H1r = C.registration_h(reg1, mf, lukec, H0)
-        H1 = Hf @ H1r                                        # luke -> meanbrain
-        C.write_h(H1, o(f"B1_meanbrain_to_luke_affine_fx{fx}.txt"))
-        for f in os.listdir(out):
-            if f.startswith(f"_tmp_B1_") and f"fx{fx}" in f:
-                os.remove(o(f))
-        w = C.warp_h(H1, movc, lukec).numpy()
-        wm = C.warp_h(H1, mmask_t, lukec, "nearestNeighbor").numpy() > 0.5
-        r = float(np.corrcoef(lukec.numpy()[lm], w[lm])[0, 1])
-        mi, nmi = C.mutual_information(lukec.numpy()[lm], (w * wm)[lm], P["mi_bins"])
-        H = H1 @ Hflip_l @ H2                                # JRC -> luke_zflip -> luke -> meanbrain
-        out_B[fx] = dict(H=H, H1=H1, b1_pearson=round(r, 4), b1_nmi=round(nmi, 5), b1_mi=round(mi, 5),
-                         b1_det=round(float(np.linalg.det(H1[:3, :3])), 4), b1_warp=w)
-        log(f"B1 meanbrain->luke fx{fx}: pearson {r:.4f} nmi {nmi:.4f} det {out_B[fx]['b1_det']}")
+        d = b1_affine(lukec, lmask, movc, mmask_t, fx, P, out, "")
+        C.write_h(d["H1"], o(f"B1_meanbrain_to_luke_affine_fx{fx}.txt"))
+        d["H"] = d["H1"] @ Hflip_l @ H2                     # JRC -> luke_zflip -> luke -> meanbrain
+        out_B[fx] = d
+        log(f"B1 meanbrain->luke fx{fx}: pearson {d['b1_pearson']:.4f} nmi {d['b1_nmi']:.4f} det {d['b1_det']}")
     # composition self-check: chain of files == composed matrix
     # ants.apply_transforms applies the first-listed transform to the fixed point first
     chk = ants.apply_transforms(fix, movc, transformlist=[o("B2_luke_zflip_to_jrc_affine_brezovec.txt"),
@@ -355,6 +417,9 @@ def main():
     a = parse()
     cfg = C.load_config(a.config)
     P = dict(DEFAULTS, **cfg.get("step2", {}))
+    if a.seed is not None:
+        P["random_seed"] = a.seed
+    P["itk_threads"] = os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "default")
     out = cfg["outdir"]
     o = lambda n: os.path.join(out, n)  # noqa: E731
     logs = []
@@ -365,6 +430,8 @@ def main():
 
     if a.choose:
         return finalise(out, a.choose, a.reason)
+    if a.variant:
+        return variant_B(cfg, P, out, a.variant, a.variant_mask, log)
 
     fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
     movc = ants.image_read(o("meanbrain_2um_clahe.nii.gz"))

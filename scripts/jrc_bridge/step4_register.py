@@ -49,12 +49,20 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--init", required=True)
     ap.add_argument("--mask", required=True, choices=["withOL", "noOL"])
+    ap.add_argument("--variant", default="", help="use the step-2/3 variant files suffixed _<variant>; run name "
+                                                  "<mask>_<fx>_<variant>")
+    ap.add_argument("--seed", type=int, default=None, help="override random_seed (affine uses seed+1, SyN seed+2; "
+                    "bit-reproducible only with ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1)")
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     P = dict(DEFAULTS, **cfg.get("step4", {}))
+    if a.seed is not None:
+        P["random_seed"] = a.seed
+    P["itk_threads"] = os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "default")
     out = cfg["outdir"]
     o = lambda n: os.path.join(out, n)  # noqa: E731
-    fx = a.init.split("_", 1)[1]
+    v = f"_{a.variant}" if a.variant else ""
+    fx = a.init.split("_", 1)[1] + v
     run = f"{a.mask}_{fx}"
     tmp = o(f"_tmp_step4_{run}")
     os.makedirs(tmp, exist_ok=True)
@@ -64,12 +72,12 @@ def main():
     fix = ants.image_read(o(f"jrc_crop_{a.mask}_{fx}.nii.gz"))
     mask = ants.image_read(o(f"jrc_mask_crop_{a.mask}_{fx}.nii.gz"))
     mov = ants.image_read(o(P["moving"]))
-    init = o(P["init_files"][a.init])
+    init = o(P["init_files"][a.init].replace(".txt", f"{v}.txt"))
     H0 = C.read_h(init)
 
     # ---------------------------------------------------------------- affine
     t0 = time.time()
-    ra = ants.registration(fix, mov, type_of_transform="Affine", initial_transform=[init], mask=mask,
+    ra = C.register(fix, mov, type_of_transform="Affine", initial_transform=[init], mask=mask,
                            mask_all_stages=True, aff_metric=P["aff_metric"], aff_sampling=P["aff_sampling"],
                            grad_step=P["aff_grad_step"], aff_iterations=tuple(P["aff_iterations"]),
                            aff_shrink_factors=tuple(P["aff_shrink"]), aff_smoothing_sigmas=tuple(P["aff_smooth"]),
@@ -83,7 +91,7 @@ def main():
     # ---------------------------------------------------------------- SyN
     t0 = time.time()
     prefix = os.path.join(tmp, "syn_")
-    rs = ants.registration(fix, mov, type_of_transform=P["syn_type"], initial_transform=[o(aff_name)], mask=mask,
+    rs = C.register(fix, mov, type_of_transform=P["syn_type"], initial_transform=[o(aff_name)], mask=mask,
                            mask_all_stages=True, syn_metric=P["syn_metric"], syn_sampling=P["syn_sampling"],
                            flow_sigma=P["flow_sigma"], total_sigma=P["total_sigma"],
                            reg_iterations=tuple(P["syn_iterations"]), write_composite_transform=True,
@@ -107,7 +115,7 @@ def main():
     C.write(ants.apply_transforms(fix_full, mov, [comp]), o(f"meanbrain_in_jrc_syn_{run}.nii.gz"))
     shutil.rmtree(tmp, ignore_errors=True)
 
-    info = dict(P, init=a.init, mask=a.mask, affine_seconds=round(t_aff), syn_seconds=round(t_syn),
+    info = dict(P, init=a.init + v, mask=a.mask, variant=a.variant, affine_seconds=round(t_aff), syn_seconds=round(t_syn),
                 composite_check_rel_err=comp_err, affine_det=float(np.linalg.det(Ha[:3, :3])),
                 fixed_crop_shape=list(fix.shape), total_seconds=round(time.time() - t_all))
     with open(o(f"params_step4_{run}.json"), "w") as f:
