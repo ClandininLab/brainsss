@@ -97,7 +97,12 @@ def repro(cfg, P, out, o):
     with open(o("old_fda_repro.json"), "w") as f:
         json.dump(res, f, indent=2)
     fig_path = repro_fig(fix, old, ours, o, cfg, res)
-    C.update_manifest(out, "step9_old_fda_repro", params=res, files={
+    C.update_manifest(out, "step9_old_fda_repro", params=res, inputs={"old_fda_in_jrc": {
+        "path": cfg["old_fda_in_jrc"],
+        "WARNING": "stored A-P REVERSED relative to the raw JRC2018F array (axis2 flipped; header is identity / 1 um "
+                   "and says nothing). The lab code flips it on load; do NOT compare it raw. Use "
+                   "old_fda_in_jrc_2um_stripped.nii.gz (flipped back into JRC order).",
+        "note": cfg.get("old_fda_note", "")}}, files={
         "old_fda_in_jrc_2um_stripped.nii.gz": "Lab's old FDA-in-JRC (input), header-stripped onto the JRC 2 um grid.",
         "luke_in_jrc_B2_ours.nii.gz": "Our B2 (Brezovec recipe, recomputed in step 2) applied to luke.nii: z-flipped, "
                                       "NN-resampled to 256x128x49, affine to JRC 2 um (linear).",
@@ -163,16 +168,177 @@ def repro_fig(fix, old, ours, o, cfg, res):
     return p
 
 
+# --------------------------------------------------------------------------- part score
+REGIONS = {"AL": [24, 70], "MB lobes": [17, 18, 19, 64, 65, 66], "EB": [23], "FB": [26], "PB": [6],
+           "MED": [25, 71], "LO": [3, 53], "LP": [22, 69]}
+CENTRAL, OPTIC = ["AL", "MB lobes", "EB", "FB", "PB"], ["MED", "LO", "LP"]
+
+
+def edge_scores(arr, support, lab, brain, sigma=1.0, erode_vox=3):
+    """Outline edge score (as step5_qc.edge_alignment, in JRC space): mean gradient magnitude of the image on each
+    region's JRC-label boundary / mean over the brain. Only voxels >= erode_vox inside the image's valid support
+    count (so the FOV border is not scored as an edge); 'cover' = fraction of the boundary that is scored.
+    Central / optic = pooled boundary voxels of their regions."""
+    from scipy import ndimage as ndi
+    g = ndi.gaussian_gradient_magnitude(arr.astype(np.float32), sigma)
+    sup = ndi.binary_erosion(support, iterations=erode_vox)
+    base = g[brain & sup].mean()
+    res, pooled = {}, {"central": [], "optic": []}
+    for nm, ids in REGIONS.items():
+        m = np.isin(lab, ids)
+        b = m & ~ndi.binary_erosion(m)
+        bv = b & sup
+        cover = float(bv.sum() / b.sum())
+        res[nm] = {"score": round(float(g[bv].mean() / base), 3) if bv.sum() >= 30 else None, "cover": round(cover, 3)}
+        pooled["central" if nm in CENTRAL else "optic"].append(g[bv])
+    for k, v in pooled.items():
+        v = np.concatenate(v)
+        res[k] = {"score": round(float(v.mean() / base), 3) if v.size >= 30 else None, "cover": None}
+    return res
+
+
+def edge_peak(arr, support, lab, brain, shift_vox=3, sigma=1.0, erode_vox=3):
+    """Alignment-specific control: score with the labels in place / mean score with the labels shifted by +-shift_vox
+    along each axis (6 shifts). Cancels the image's overall edge content; > 1 means the outlines sit on edges better
+    where they are than nearby, i.e. the alignment is at an edge optimum."""
+    base = edge_scores(arr, support, lab, brain, sigma, erode_vox)
+    shifted = []
+    for ax in range(3):
+        for s in (-shift_vox, shift_vox):
+            shifted.append(edge_scores(arr, support, np.roll(lab, s, axis=ax), brain, sigma, erode_vox))
+    out = {}
+    for k, v in base.items():
+        vals = [d[k]["score"] for d in shifted if d[k]["score"] is not None]
+        out[k] = round(v["score"] / np.mean(vals), 3) if v["score"] is not None and vals else None
+    return out
+
+
+def new_in_jrc(cfg, fix, o, run):
+    """Our meanbrain (stripped, no CLAHE) and its valid-FOV mask warped into JRC with Composite_<run>.h5."""
+    mb = ants.image_read(o("meanbrain_2um_stripped.nii.gz"))
+    valid = mb.new_image_like((mb.numpy() > 0).astype(np.float32))
+    comp = o(f"Composite_{run}.h5")
+    w = ants.apply_transforms(fix, mb, [comp])
+    v = ants.apply_transforms(fix, valid, [comp], interpolator="nearestNeighbor").numpy() > 0.5
+    return w, v
+
+
+def score(cfg, P, out, o):
+    import csv
+    run = P.get("run", "withOL_fx1")
+    fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
+    lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
+    brain = ants.image_read(o("jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
+    old = ants.image_read(o("old_fda_in_jrc_2um_stripped.nii.gz"))       # flipped-back copy (repro)
+    new, new_sup = new_in_jrc(cfg, fix, o, run)
+    C.write(new, o(f"meanbrain_raw_in_jrc_syn_{run}.nii.gz"))
+    old_sup = old.numpy() > 0
+    imgs = {"old": (old, old_sup), "new": (new, new_sup), "jrc_ref": (fix, np.ones_like(brain))}
+    res = {}
+    for nm, (img, sup) in imgs.items():
+        res[f"{nm}_raw"] = edge_scores(img.numpy(), sup, lab, brain)
+        res[f"{nm}_peak"] = edge_peak(img.numpy(), sup, lab, brain)
+        if nm != "jrc_ref":
+            res[f"{nm}_clahe"] = edge_scores(C.clahe(img, 10.0, 0.02)[0].numpy(), sup, lab, brain)
+    rows = []
+    for r in list(REGIONS) + ["central", "optic"]:
+        rows.append({"region": r, "old_affine": res["old_raw"][r]["score"], "new_affine_syn": res["new_raw"][r]["score"],
+                     "old_clahe": res["old_clahe"][r]["score"], "new_clahe": res["new_clahe"][r]["score"],
+                     "jrc_self": res["jrc_ref_raw"][r]["score"],
+                     "old_peak": res["old_peak"][r], "new_peak": res["new_peak"][r], "jrc_self_peak": res["jrc_ref_peak"][r],
+                     "cover_old": res["old_raw"][r]["cover"], "cover_new": res["new_raw"][r]["cover"]})
+    with open(o("old_vs_new_edge_scores.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    with open(o("old_vs_new_edge_scores.json"), "w") as f:
+        json.dump(res, f, indent=2)
+    for r in rows:
+        print(r)
+    C.update_manifest(out, "step10_old_vs_new_score", params={"run": run, "regions": REGIONS, "sigma_vox": 1.0,
+                                                              "support_erode_vox": 3, "table": rows},
+                      files={"old_vs_new_edge_scores.csv": "Per region and pooled central/optic: outline edge score of the "
+                                                           "JRC labels on old FDA-in-JRC vs new meanbrain-in-JRC (raw and "
+                                                           "CLAHE-both), JRC self-score as ceiling, boundary coverage.",
+                             "old_vs_new_edge_scores.json": "Same, full detail.",
+                             f"meanbrain_raw_in_jrc_syn_{run}.nii.gz": f"Stripped meanbrain (no CLAHE) warped into JRC "
+                                                                        f"with Composite_{run}.h5 (scored image)."},
+                      notes=["Old = lab FDA (luke) in JRC, affine only (Brezovec). New = YS300YS500 meanbrain via the "
+                             f"{run} bridge, affine + SyN; SyN can bend the image onto the label edges, so the comparison "
+                             "favours the new bridge by construction.",
+                             "Edge score = mean gradient magnitude (sigma 1 voxel) on a region's JRC-label boundary / mean "
+                             "in the JRC brain mask, both restricted to voxels >= 3 voxels inside the image's valid FOV. "
+                             ">1 = outlines sit on edges. Raw images scored as is; CLAHE variant applies the same CLAHE "
+                             "(10 um, clip 0.02) to both. jrc_self = JRC2018F scored against its own labels (ceiling).",
+                             "The raw edge score also measures how sharp each image is (luke vs the nSyb meanbrain), not "
+                             "only alignment. *_peak = score with the labels in place / mean score with the labels "
+                             "shifted +-3 voxels (6 um) along each axis: cancels the image's edge content; >1 = the "
+                             "outlines sit at a local edge optimum. Use the peak columns to compare alignment.",
+                             "Different images (luke vs nSyb-tdTomato meanbrain, different contrast/depth fall-off) limit "
+                             "the comparison; use it as a relative indication, not a validation."])
+
+
+# --------------------------------------------------------------------------- part slide
+def slide(cfg, P, out, o):
+    from matplotlib import patheffects as pe  # noqa: F401
+    from slide_figure import GROUPS as G, SHOW, outlines
+    run = P.get("run", "withOL_fx1")
+    fix = ants.image_read(o("jrc2018f_2um_stripped.nii.gz"))
+    lab = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
+    jm = ants.image_read(o("jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
+    old = ants.image_read(o("old_fda_in_jrc_2um_stripped.nii.gz"))
+    new = ants.image_read(o(f"meanbrain_raw_in_jrc_syn_{run}.nii.gz"))
+    # same display processing for both: CLAHE (10 um, clip 0.02) in JRC space, then per-panel contrast
+    oa, na = C.clahe(old, 10.0, 0.02)[0].numpy(), C.clahe(new, 10.0, 0.02)[0].numpy()
+    mirror = json.load(open(o("params_step1.json")))["labels"]["jrc_axis0_toward_by_labels"] == "L"
+    zs = level_planes(lab, ascending_is_anterior=True)
+    bb = bbox2(jm)
+    w, h = bb[0].stop - bb[0].start, bb[1].stop - bb[1].start
+    fig = plt.figure(figsize=(26, 26 / 4 * 2 * h / w + 2.6), facecolor="black")
+    gs = fig.add_gridspec(2, 4, hspace=0.10, wspace=0.03, left=0.045, right=0.995, top=0.88, bottom=0.10)
+    rows = [("Old FDA\n(affine)", oa), ("New template\n(affine+SyN)", na)]
+    for r, (rname, arr) in enumerate(rows):
+        for c, (name, z) in enumerate(zs):
+            ax = fig.add_subplot(gs[r, c])
+            ax.imshow(panel(arr, z, bb, mirror, norm=True), cmap="gray", vmin=0, vmax=1, interpolation="bilinear")
+            outlines(ax, panel(lab, z, bb, mirror))
+            tags(ax, "L", "R")
+            if r == 0:
+                ax.set_title(f"{name} level", color="white", fontsize=20, pad=6)
+            if c == 0:
+                ax.text(-0.03, 0.5, rname, transform=ax.transAxes, rotation=90, color="white", fontsize=17,
+                        ha="right", va="center")
+            ax.axis("off")
+    fig.suptitle("Old FDA (affine) vs new-line template (affine+SyN) in JRC2018F", color="white", fontsize=28, y=0.985)
+    handles = [plt.matplotlib.lines.Line2D([], [], color=G[g][1], lw=4, label=g) for g in SHOW]
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False, labelcolor="white", fontsize=16,
+               handlelength=1.6, columnspacing=1.4)
+    fig.text(0.995, 0.01, "JRC2018F label outlines; both images CLAHE-processed identically in JRC space",
+             color="#aaaaaa", fontsize=12, ha="right", va="bottom")
+    png, pdf = o("slide_old_vs_new_FDA.png"), o("slide_old_vs_new_FDA.pdf")
+    fig.savefig(png, dpi=200, facecolor="black")
+    fig.savefig(pdf, facecolor="black")
+    plt.close(fig)
+    C.update_manifest(out, "step11_slide_old_vs_new", params={"run": run, "planes_jrc_axis2": zs},
+                      files={"slide_old_vs_new_FDA.png": "Slide: old FDA-in-JRC (top, affine) vs new meanbrain-in-JRC "
+                                                         f"({run}, affine+SyN, bottom) with the same JRC outlines at the "
+                                                         "AL / MB lobes / EB-FB / LO-LP levels; fly's left on the left.",
+                             "slide_old_vs_new_FDA.pdf": "Same as PDF."},
+                      notes=["Both rows: CLAHE (10 um, clip 0.02) applied in JRC space, per-panel contrast; JRC "
+                             "row mirrored for display (fly's left on the left)."])
+    print(png)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
-    ap.add_argument("--part", required=True, choices=["repro"])
+    ap.add_argument("--part", required=True, choices=["repro", "score", "slide"])
     a = ap.parse_args()
     cfg = C.load_config(a.config)
     P = dict(DEFAULTS, **cfg.get("old_fda", {}))
     out = cfg["outdir"]
     o = lambda n: os.path.join(out, n)  # noqa: E731
-    {"repro": repro}[a.part](cfg, P, out, o)
+    {"repro": repro, "score": score, "slide": slide}[a.part](cfg, P, out, o)
 
 
 if __name__ == "__main__":
