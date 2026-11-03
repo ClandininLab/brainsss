@@ -124,7 +124,7 @@ def repro_fig(fix, old, ours, o, cfg, res):
     lab_j = ants.image_read(o("jrc2018f_neuropil_labels_2um.nii.gz")).numpy().astype(np.uint8)
     jm = ants.image_read(o("jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
     mirror = json.load(open(o("params_step1.json")))["labels"]["jrc_axis0_toward_by_labels"] == "L"
-    zs = level_planes(lab_j, ascending_is_anterior=True)
+    zs = level_planes(lab_j, low_index_is_anterior=True)
     bb = bbox2(jm)
     oa, ua = old.numpy(), ours.numpy()
     fig = plt.figure(figsize=(26, 9.6), facecolor="black")
@@ -291,7 +291,7 @@ def slide(cfg, P, out, o):
     # same display processing for both: CLAHE (10 um, clip 0.02) in JRC space, then per-panel contrast
     oa, na = C.clahe(old, 10.0, 0.02)[0].numpy(), C.clahe(new, 10.0, 0.02)[0].numpy()
     mirror = json.load(open(o("params_step1.json")))["labels"]["jrc_axis0_toward_by_labels"] == "L"
-    zs = level_planes(lab, ascending_is_anterior=True)
+    zs = level_planes(lab, low_index_is_anterior=True)
     bb = bbox2(jm)
     w, h = bb[0].stop - bb[0].start, bb[1].stop - bb[1].start
     fig = plt.figure(figsize=(26, 26 / 4 * 2 * h / w + 2.6), facecolor="black")

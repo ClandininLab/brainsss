@@ -34,13 +34,13 @@ SIDES = {"AL": [[24], [70]], "MB lobes": [[17, 18, 19], [64, 65, 66]], "EB": [[2
 TITLE = "YS300YS500 meanbrain → JRC2018F (provisional)"
 
 
-def level_planes(lab, ascending_is_anterior):
+def level_planes(lab, low_index_is_anterior):
     """Plane (axis2) of maximal cross-section of each level's groups."""
     zs = []
     for name, groups in LEVELS:
         ids = sum((GROUPS[g][0] for g in groups), [])
         zs.append((name, int(np.isin(lab, ids).sum((0, 1)).argmax())))
-    return sorted(zs, key=lambda t: t[1], reverse=not ascending_is_anterior)   # anterior first
+    return sorted(zs, key=lambda t: t[1], reverse=not low_index_is_anterior)   # anterior first
 
 
 def bbox2(mask, pad=4):
@@ -106,8 +106,8 @@ def main():
     mirror_mb, mirror_j = mov_toward == "L", jrc_toward == "L"
 
     # meanbrain axis2 runs P->A (higher = anterior); JRC axis2 runs A->P
-    zs_mb = level_planes(lab_mb, ascending_is_anterior=False)
-    zs_j = level_planes(lab_j, ascending_is_anterior=True)
+    zs_mb = level_planes(lab_mb, low_index_is_anterior=False)
+    zs_j = level_planes(lab_j, low_index_is_anterior=True)
     bb_mb, bb_j = bbox2(mb_mask), bbox2(j_mask)
 
     ncol = len(LEVELS)
