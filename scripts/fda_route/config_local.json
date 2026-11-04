@@ -1,0 +1,9 @@
+{
+  "_comment": "Phase 1 of the FDA route: YS300YS500 meanbrain -> published FDA (BIFROST thresholded_FDA). Local only. Relative paths resolve against this file's directory.",
+  "fda": "../../jrc_bridge_work/inputs/bifrost/thresholded_FDA.nii",
+  "fda_spacing_um": 0.38,
+  "bridge_outdir": "../../jrc_bridge_work/YS300YS500_meanbrain_to_JRC2018F",
+  "outdir": "../../jrc_bridge_work/meanbrain_to_FDA_sweep",
+  "b1_file": "B1_meanbrain_to_luke_affine_fx1_Otsu_s2.txt",
+  "bridge_labels_in_meanbrain": "jrc_labels_in_meanbrain_withOL_fx1_Otsu_s2.nii.gz"
+}
