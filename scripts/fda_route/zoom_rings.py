@@ -173,23 +173,30 @@ def panel(rows, planes, c0_um, title, png):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--mb-fda", default=None, help="meanbrain (depth-normalised) in FDA space; default: sweep run")
+    ap.add_argument("--mb-jrc", default=None, help="meanbrain (depth-normalised) in JRC space for row (b)")
+    ap.add_argument("--label", default=None, help="name of the route shown in the panels")
+    ap.add_argument("--outsub", default="zoom_structures", help="output subfolder of compose_outdir")
     a = ap.parse_args()
     cfg = F.load_config(a.config)
     base = os.path.dirname(os.path.abspath(a.config))
     absp = lambda k: os.path.normpath(os.path.join(base, cfg[k]))  # noqa: E731
-    run, brun = cfg["fda_route_run"], cfg["compare_bridge_run"]
+    brun = cfg["compare_bridge_run"]
+    run = a.label or cfg["fda_route_run"]
     cdir = absp("compose_outdir")
-    out = os.path.join(cdir, "zoom_structures")
+    out = os.path.join(cdir, a.outsub)
     os.makedirs(out, exist_ok=True)
     o = lambda n: os.path.join(out, n)  # noqa: E731
 
     fda2 = F.fda_2um(cfg).numpy()
     fda_nat = np.asarray(nib.load(cfg["fda"]).dataobj, np.float32)
     sp_n = cfg["fda_spacing_um"]
-    mb_fda = ants.image_read(os.path.join(cfg["outdir"], run, "meanbrain_depthnorm_in_fda.nii.gz")).numpy()
+    mb_fda = ants.image_read(a.mb_fda or os.path.join(cfg["outdir"], cfg["fda_route_run"],
+                                                      "meanbrain_depthnorm_in_fda.nii.gz")).numpy()
     jrc = ants.image_read(F.bridge(cfg, "jrc2018f_2um_stripped.nii.gz")).numpy()
     va = np.asarray(nib.load(absp("old_fda_in_jrc")).dataobj, np.float32)
-    vb = ants.image_read(os.path.join(cdir, f"meanbrain_depthnorm_in_jrc_via_fda_{run}.nii.gz")).numpy()
+    vb = ants.image_read(a.mb_jrc or os.path.join(
+        cdir, f"meanbrain_depthnorm_in_jrc_via_fda_{cfg['fda_route_run']}.nii.gz")).numpy()
     vc = ants.image_read(os.path.join(cdir, f"meanbrain_depthnorm_in_jrc_bridge_{brun}.nii.gz")).numpy()
     bv = absp("bifrost_fwd_check")
     x_full = np.asarray(nib.load(os.path.join(bv, "fwd_map_jrc2um_to_fda_um.nii.gz")).dataobj, np.float32)
@@ -283,7 +290,7 @@ def main():
                 record("JRC2018F", feat, side, ref, f"{mov} (40 um search)", cen[ref][0], far[mov][0], far[mov][1],
                        jpl, ref, mov, np.r_[cen[ref][0].mean(0), zc], far[mov][2])
         cj0 = cen["JRC2018F"][0].mean(0) * 2.0
-        lab = {"JRC2018F": "JRC2018F", "a": "(a) old FDA, BIFROST", "b": f"(b) mb via FDA {run}",
+        lab = {"JRC2018F": "JRC2018F", "a": "(a) old FDA, BIFROST", "b": f"(b) mb via {run}",
                "c": "(c) mb direct bridge"}
         orange = {"m": "o", "c": "orange", "ms": 8}
         prow = []

@@ -215,6 +215,31 @@ def best_shift(J, T, sel, R, step=1):
     return np.array(bs), at((0, 0, 0)), best
 
 
+def gradmag(a, sigma):
+    """Gradient magnitude of the local-normalised image: insensitive to the sign of the contrast (structures that
+    are bright in one line and dark in the other still match)."""
+    return ndi.gaussian_gradient_magnitude(lnorm(a, sigma), 1.0)
+
+
+def region_offsets(cfg, ref, img, sig_ref=1.0, sig_img=0.5, R=8, mode="grad"):
+    """Per-region shift of img's structure relative to ref's fixed anatomical patches (JRC2018F label bbox + 5 vox),
+    integer search +/-R voxels. mode 'grad': NCC on gradient magnitude (contrast-sign insensitive); 'ncc': plain NCC
+    on local-normalised intensities."""
+    patches, _, _ = region_patches(cfg, pad=5, R=R)
+    if mode == "grad":
+        J, T = gradmag(ref, sig_ref), gradmag(img, sig_img)
+    else:
+        J, T = lnorm(ref, sig_ref), lnorm(img, sig_img)
+    rows = []
+    for (reg, side), sel in patches.items():
+        s, n0, nb = best_shift(J, T, sel, R)
+        lat, ven, ant = anat(s, side)
+        rows.append({"region": reg, "side": side, "lateral_um": lat, "ventral_um": ven, "anterior_um": ant,
+                     "dist_um": round(float(np.linalg.norm(s * 2.0)), 1), "ncc_at_0": round(n0, 3),
+                     "ncc_best": round(nb, 3), "at_edge": bool(np.abs(s).max() == R), "mode": mode})
+    return rows
+
+
 def anat(s_vox, side, sp=2.0):
     """FDA/JRC axes: axis0 -> fly's left, axis1 -> ventral, axis2 -> posterior. Returns (+lateral, +ventral,
     +anterior) um; midline regions: + lateral = toward the fly's right."""

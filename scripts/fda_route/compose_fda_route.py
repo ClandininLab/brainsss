@@ -1,21 +1,23 @@
 """Phase 1b: compose meanbrain -> FDA (sweep run, default r18_flow5) -> JRC2018F (published BIFROST bridge, lobe mask
 on) and compare with the old FDA (published bridge) and with the direct bridge (cfg compare_bridge_run).
 
-    python compose_fda_route.py --config config_local.json [--run r18_flow5]
+    python compose_fda_route.py --config config_local.json [--run r18_flow5] [--labels]
 
 Chain (point maps; every image is resampled once from its own native grid):
   JRC point p --BIFROST forward (bifrost_map.py)--> FDA point x --sweep run [Warp, affine]--> meanbrain point m
   meanbrain point m --sweep run [affine^-1, InverseWarp]--> FDA point x --BIFROST inverse--> JRC point p
 The sweep-run maps are evaluated as coordinate images (meanbrain / FDA physical coordinates warped by ANTs onto the
 other grid, linear interpolation = exact for a linear coordinate function, validity from a warped ones image).
-Outputs in <compose_outdir>/:
-  meanbrain_{raw,depthnorm}_in_jrc_via_fda_<run>.nii.gz       (JRC2018F 2 um, header-stripped)
-  meanbrain_depthnorm_in_jrc_bridge_<bridge>.nii.gz            (direct bridge, same display input)
-  jrc_labels_in_meanbrain_via_fda_<run>.nii.gz                (meanbrain 2 um frame, nearest)
-  labels_dice_fda_route_vs_bridge.csv                          (per label, both label maps on the meanbrain)
-  offsets_three_rows.csv / offsets_three_rows.md              (per-region NCC offsets vs JRC2018F, JRC space)
-  compare_<level>.png                                          (rows: JRC2018F, a old FDA, b FDA route, c bridge)
-  compose_summary.json                                         (checks: map accuracy, inverse consistency, r)
+compose() is reused by landmark_route.py for any FDA -> meanbrain map. Outputs in <compose_outdir>/ (tag =
+fda_<run>, or the landmark route's tag):
+  meanbrain_{raw,depthnorm}_in_jrc_via_<tag>.nii.gz           (JRC2018F 2 um, header-stripped)
+  meanbrain_depthnorm_in_jrc_bridge_<bridge>.nii.gz            (direct bridge, same display input; cached)
+  offsets_three_rows_<tag>.csv / .md                           (per-region offsets vs JRC2018F in JRC space:
+                                                                gradient-magnitude NCC = primary, plain NCC = ref)
+  compare_<tag>_<level>.png                                    (rows: JRC2018F, a old FDA, b route, c bridge)
+  compose_summary_<tag>.json                                   (checks: map accuracy, round trip, r)
+  with --labels only: jrc_labels_in_meanbrain_via_<tag>.nii.gz, labels_dice_<tag>_vs_bridge.csv (not for use:
+  both label maps are known to be off, see zoom_rings.py)
 """
 import argparse
 import csv
@@ -39,7 +41,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 ROWS = ("a", "b", "c")
 ROW_TITLE = {"ref": "JRC2018F (reference)", "a": "(a) old FDA via published BIFROST bridge",
-             "b": "(b) meanbrain via FDA route ({run} + BIFROST)", "c": "(c) meanbrain via direct bridge ({bridge})"}
+             "b": "(b) meanbrain via {route} + BIFROST", "c": "(c) meanbrain via direct bridge ({bridge})"}
 # level name, plane from the centroid of these labels (mean z), zoom box from the bbox of these labels in the plane
 LEVELS = [("MB lobes", ["MB_ML_L", "MB_ML_R"], ["MB_ML_L", "MB_ML_R", "MB_VL_L", "MB_VL_R"], 10),
           ("EB-FB", ["EB", "FB"], ["EB", "FB"], 22),
@@ -142,171 +144,172 @@ def figure_level(name, z, box, imgs, lab2d, edges, out_png, titles, ids_in_plane
     plt.close(fig)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--run", default=None)
-    a = ap.parse_args()
-    cfg = F.load_config(a.config)
-    run = a.run or cfg["fda_route_run"]
-    brun = cfg["compare_bridge_run"]
-    base = os.path.dirname(os.path.abspath(a.config))
-    absp = lambda k: os.path.normpath(os.path.join(base, cfg[k]))  # noqa: E731
-    out = absp("compose_outdir")
+
+def roundtrip_stats(f2m, f2m_ok, m2f, m2f_ok, brain):
+    """|m - f2m(m2f(m))| on meanbrain-brain voxels whose FDA point lands where f2m is valid (um)."""
+    sel = brain & ndi.binary_erosion(m2f_ok, iterations=1)
+    xf = m2f[sel]
+    # a point counts only if its whole interpolation neighbourhood is valid (linear sampling next to an invalid
+    # voxel mixes in zeros and fakes a large error)
+    inside = sample(ndi.binary_erosion(f2m_ok, iterations=1).astype(np.float32), xf, 2.0, order=0) > 0.5
+    back = np.stack([sample(f2m[..., k], xf[inside], 2.0) for k in range(3)], 1)
+    d = np.linalg.norm(back - np.argwhere(sel)[inside] * 2.0, axis=1)
+    return {"median": float(np.median(d)), "p95": float(np.percentile(d, 95)), "p99": float(np.percentile(d, 99)),
+            "max": float(d.max()), "frac_brain_voxels_evaluated": float(inside.mean())}
+
+
+def compose(cfg, absp, f2m, f2m_ok, m2f, m2f_ok, out, tag, route_title, labels=False, log=print, summ=None):
+    """Compose an FDA -> meanbrain point map with the BIFROST JRC -> FDA map and compare with (a) the old FDA via
+    BIFROST and (c) the direct bridge. f2m: (FDA 2 um grid, 3) meanbrain physical point per FDA voxel; m2f: the
+    inverse on the meanbrain grid (only needed for labels and the round-trip check)."""
     os.makedirs(out, exist_ok=True)
     o = lambda n: os.path.join(out, n)  # noqa: E731
-    rd = os.path.join(cfg["outdir"], run)
-    t0 = time.time()
-    log = lambda s: print(f"[{time.time() - t0:5.0f}s] {s}", flush=True)  # noqa: E731
-    summ = {"run": run, "bridge_run": brun, "bifrost_h5": os.path.basename(cfg["bifrost_h5"]), "lobe_mask": True,
-            "itk_threads": os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "default")}
-
+    brun = cfg["compare_bridge_run"]
+    summ = dict(summ or {})
+    summ.update({"route": tag, "bridge_run": brun, "bifrost_h5": os.path.basename(cfg["bifrost_h5"]), "lobe_mask": True,
+                 "itk_threads": os.environ.get("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "default")})
     jrc = ants.image_read(F.bridge(cfg, "jrc2018f_2um_stripped.nii.gz"))
     lab = np.rint(ants.image_read(F.bridge(cfg, "jrc2018f_neuropil_labels_2um.nii.gz")).numpy()).astype(np.int32)
     jmask = ants.image_read(F.bridge(cfg, "jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
     ids = F.label_ids(cfg)
     names = {v: k for k, v in ids.items()}
-    fda = F.fda_2um(cfg)
     raw = ants.image_read(F.bridge(cfg, "meanbrain_2um_stripped.nii.gz"))
     dn = ants.image_read(F.bridge(cfg, "meanbrain_2um_depthnorm.nii.gz"))
-
-    # ---- sweep-run point maps (coordinate images)
-    warp, aff = os.path.join(rd, "syn_1Warp.nii.gz"), os.path.join(rd, "affine_stage.mat")
-    iwarp = os.path.join(rd, "syn_1InverseWarp.nii.gz")
-    f2m, f2m_ok = warp_coords(fda, raw, [warp, aff])                       # FDA voxel -> meanbrain point
-    m2f, m2f_ok = warp_coords(raw, fda, [aff, iwarp], inv=[True, False])   # meanbrain voxel -> FDA point
-    log("sweep-run coordinate maps done")
-    # inverse consistency of the sweep run's maps on the meanbrain brain (Li mask with optic lobes)
     li = ants.image_read(F.bridge(cfg, "meanbrain_brainmask_2um_withOL.nii.gz")).numpy() > 0
-    sel = li & m2f_ok
-    xf = m2f[sel]
-    back = np.stack([sample(f2m[..., k], xf, 2.0) for k in range(3)], 1)
-    mpts = np.argwhere(sel) * 2.0
-    rt = np.linalg.norm(back - mpts, axis=1)
-    summ["sweep_run_roundtrip_um_on_meanbrain_brain"] = {"median": float(np.median(rt)), "p95": float(np.percentile(rt, 95)),
-                                                         "p99": float(np.percentile(rt, 99)), "max": float(rt.max())}
-    log(f"sweep run round trip on meanbrain brain: {summ['sweep_run_roundtrip_um_on_meanbrain_brain']}")
+    if m2f is not None:
+        summ["route_roundtrip_um_on_meanbrain_brain"] = roundtrip_stats(f2m, f2m_ok, m2f, m2f_ok, li)
+        log(f"route round trip: {summ['route_roundtrip_um_on_meanbrain_brain']}")
 
     BM = BifrostMap(absp("bifrost_h5"))
     log("BIFROST fields in memory")
-
-    # ---- (b) forward: JRC 2 um voxel -> FDA -> meanbrain
+    # ---- (b) JRC 2 um voxel -> FDA -> meanbrain
     p = np.indices(jrc.shape).reshape(3, -1).T.astype(np.float64) * 2.0
     x = BM.forward(p, lobe_mask=True)
-    ref_map = cfg.get("bifrost_fwd_check")
-    if ref_map:
+    if cfg.get("bifrost_fwd_check"):
         bv = absp("bifrost_fwd_check")
         x_full = np.asarray(nib.load(os.path.join(bv, "fwd_map_jrc2um_to_fda_um.nii.gz")).dataobj, np.float64).reshape(-1, 3)
         x_nosm = np.load(os.path.join(bv, "fwd_map_nosm_jrc2um_to_fda_um.npy")).astype(np.float64).reshape(-1, 3)
         lm = np.asarray(nib.load(os.path.join(bv, "lobe_mask_in_jrc_2um.nii.gz")).dataobj).reshape(-1) > 0
-        x_ref = np.where(lm[:, None], x_nosm, x_full)
-        d = np.linalg.norm(x - x_ref, axis=1)[jmask.reshape(-1)]
-        summ["bifrost_forward_vs_fullres_um_in_jrc_mask"] = {"median": float(np.median(d)), "p99": float(np.percentile(d, 99)),
-                                                             "max": float(d.max())}
-        log(f"BIFROST forward (in-memory, lobe mask) vs full-res streaming map: {summ['bifrost_forward_vs_fullres_um_in_jrc_mask']}")
+        d = np.linalg.norm(x - np.where(lm[:, None], x_nosm, x_full), axis=1)[jmask.reshape(-1)]
+        summ["bifrost_forward_vs_fullres_um_in_jrc_mask"] = {"median": float(np.median(d)),
+                                                             "p99": float(np.percentile(d, 99)), "max": float(d.max()),
+                                                             "note": "max occurs at the lobe-mask border "
+                                                                     "(mask subsampled 2x in memory)"}
     m = np.stack([sample(f2m[..., k], x, 2.0) for k in range(3)], 1)
     ok = sample(f2m_ok.astype(np.float32), x, 2.0, order=0) > 0.5
     vb = {}
     for nm, img in (("raw", raw), ("depthnorm", dn)):
         v = np.where(ok, sample(img.numpy(), m, 2.0), 0.0).reshape(jrc.shape).astype(np.float32)
         vb[nm] = v
-        C.write(jrc.new_image_like(v), o(f"meanbrain_{nm}_in_jrc_via_fda_{run}.nii.gz"))
-    summ["fda_route_jrc_mask_covered"] = float(ok.reshape(jrc.shape)[jmask].mean())
-    log("(b) meanbrain in JRC via FDA route written")
-
-    # ---- (c) direct bridge, same display input
-    comp = F.bridge(cfg, f"Composite_{brun}.h5")
-    vc = ants.apply_transforms(jrc, dn, transformlist=[comp]).numpy()
-    C.write(jrc.new_image_like(vc), o(f"meanbrain_depthnorm_in_jrc_bridge_{brun}.nii.gz"))
-    raw_c = ants.apply_transforms(jrc, raw, transformlist=[comp]).numpy()
-    ref_c = ants.image_read(F.bridge(cfg, f"meanbrain_raw_in_jrc_syn_{brun}.nii.gz")).numpy()
-    summ["bridge_reproduces_stored_raw_r"] = float(np.corrcoef(raw_c[jmask], ref_c[jmask])[0, 1])
-    # ---- (a) old FDA via published bridge (full-precision evaluation, lobe mask on)
+        C.write(jrc.new_image_like(v), o(f"meanbrain_{nm}_in_jrc_via_{tag}.nii.gz"))
+    summ["route_jrc_mask_covered"] = float(ok.reshape(jrc.shape)[jmask].mean())
+    log("(b) meanbrain in JRC written")
+    # ---- (c) direct bridge (cached), (a) old FDA via BIFROST
+    pc = o(f"meanbrain_depthnorm_in_jrc_bridge_{brun}.nii.gz")
+    if os.path.exists(pc):
+        vc = ants.image_read(pc).numpy()
+    else:
+        vc = ants.apply_transforms(jrc, dn, transformlist=[F.bridge(cfg, f"Composite_{brun}.h5")]).numpy()
+        C.write(jrc.new_image_like(vc), pc)
     va = np.asarray(nib.load(absp("old_fda_in_jrc")).dataobj, np.float32)
 
-    # ---- labels onto the meanbrain: meanbrain voxel -> FDA -> JRC (nearest)
-    sel = m2f_ok & (ndi.binary_dilation(li, iterations=6))
-    xm = m2f[sel]
-    pj, resid = BM.inverse(xm, lobe_mask=True)
-    L = np.zeros(raw.shape, np.int32)
-    L[sel] = sample(lab.astype(np.float32), pj, 2.0, order=0).astype(np.int32)
-    C.write(raw.new_image_like(L.astype(np.float32)), o(f"jrc_labels_in_meanbrain_via_fda_{run}.nii.gz"))
-    summ["bifrost_inverse_residual_um"] = {"p99": float(np.percentile(resid, 99)), "max": float(resid.max())}
-    # chain round trip on the meanbrain brain: m -> FDA -> JRC -> FDA -> m
-    sb = li[sel]
-    xb = BM.forward(pj[sb], lobe_mask=True)
-    mb = np.stack([sample(f2m[..., k], xb, 2.0) for k in range(3)], 1)
-    rt2 = np.linalg.norm(mb - np.argwhere(sel)[sb] * 2.0, axis=1)
-    summ["chain_roundtrip_um_on_meanbrain_brain"] = {"median": float(np.median(rt2)), "p95": float(np.percentile(rt2, 95)),
-                                                     "p99": float(np.percentile(rt2, 99)), "max": float(rt2.max())}
-    log(f"labels pulled onto meanbrain; chain round trip {summ['chain_roundtrip_um_on_meanbrain_brain']}")
-    Lb = np.rint(ants.image_read(F.bridge(cfg, cfg["bridge_labels_in_meanbrain"])).numpy()).astype(np.int32)
-    with open(o("labels_dice_fda_route_vs_bridge.csv"), "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["id", "name", "dice", "vox_fda_route", "vox_bridge", "centroid_dist_um"])
-        dl = []
-        for i in sorted(set(np.unique(L)) | set(np.unique(Lb))):
-            if i == 0:
-                continue
-            A, B = L == i, Lb == i
-            dsc = 2 * (A & B).sum() / max(A.sum() + B.sum(), 1)
-            cd = (float(np.linalg.norm((np.argwhere(A).mean(0) - np.argwhere(B).mean(0)) * 2.0))
-                  if A.any() and B.any() else float("nan"))
-            dl.append(dsc)
-            w.writerow([i, names.get(i, ""), round(dsc, 4), int(A.sum()), int(B.sum()), round(cd, 1)])
-    summ["labels_dice_vs_bridge_mean"] = float(np.mean(dl))
+    if labels and m2f is not None:
+        sel = m2f_ok & ndi.binary_dilation(li, iterations=6)
+        pj, resid = BM.inverse(m2f[sel], lobe_mask=True)
+        L = np.zeros(raw.shape, np.int32)
+        L[sel] = sample(lab.astype(np.float32), pj, 2.0, order=0).astype(np.int32)
+        C.write(raw.new_image_like(L.astype(np.float32)), o(f"jrc_labels_in_meanbrain_via_{tag}.nii.gz"))
+        summ["bifrost_inverse_residual_um_max"] = float(resid.max())
+        Lb = np.rint(ants.image_read(F.bridge(cfg, cfg["bridge_labels_in_meanbrain"])).numpy()).astype(np.int32)
+        with open(o(f"labels_dice_{tag}_vs_bridge.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "name", "dice", "vox_route", "vox_bridge", "centroid_dist_um"])
+            for i in sorted(set(np.unique(L)) | set(np.unique(Lb))):
+                if i == 0:
+                    continue
+                A, B = L == i, Lb == i
+                cd = (float(np.linalg.norm((np.argwhere(A).mean(0) - np.argwhere(B).mean(0)) * 2.0))
+                      if A.any() and B.any() else float("nan"))
+                w.writerow([i, names.get(i, ""), round(2 * (A & B).sum() / max(A.sum() + B.sum(), 1), 4),
+                            int(A.sum()), int(B.sum()), round(cd, 1)])
 
-    # ---- offsets and r vs JRC2018F, three rows
+    # ---- offsets vs JRC2018F (gradient NCC: contrast-sign insensitive; plain NCC kept for reference)
     jr = jrc.numpy()
     imgs3 = {"a": va, "b": vb["depthnorm"], "c": vc}
+    sig = {"a": 1.0, "b": 0.5, "c": 0.5}
+    titles = {k: v.format(route=route_title, bridge=brun) for k, v in ROW_TITLE.items()}
     allrows = []
     for k in ROWS:
-        offs = SR.offsets(cfg, jr, imgs3[k])
-        rr = float(np.corrcoef(jr[jmask], imgs3[k][jmask])[0, 1])
-        summ[f"r_vs_jrc_{k}"] = rr
-        for d in offs:
-            allrows.append({"row": k, **d})
-    with open(o("offsets_three_rows.csv"), "w", newline="") as f:
+        summ[f"r_vs_jrc_{k}"] = float(np.corrcoef(jr[jmask], imgs3[k][jmask])[0, 1])
+        for mode in ("grad", "ncc"):
+            for d in F.region_offsets(cfg, jr, imgs3[k], 1.0, sig[k], mode=mode):
+                allrows.append({"row": k, **d})
+    with open(o(f"offsets_three_rows_{tag}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(allrows[0]))
         w.writeheader()
         w.writerows(allrows)
-    regs = [(d["region"], d["side"]) for d in allrows if d["row"] == "a"]
-    hdr = ["row", "r vs JRC"] + [f"{g}_{s}" for g, s in regs] + ["median"]
-    md = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
-    for k in ROWS:
-        ds = [d for d in allrows if d["row"] == k]
-        cells = [f"{d['dist_um']:.0f}{'*' if d['at_edge'] else ''}" for d in ds]
-        md.append("| " + " | ".join([ROW_TITLE[k].format(run=run, bridge=brun), f"{summ[f'r_vs_jrc_{k}']:.3f}"] + cells
-                                    + [f"{np.median([d['dist_um'] for d in ds]):.1f}"]) + " |")
-    open(o("offsets_three_rows.md"), "w").write(
-        "NCC offset distance (um) of each row's structure from the JRC2018F patch, in JRC2018F space "
-        "(local-normalised images, +/-16 um search, * = at the search edge). Signed components in offsets_three_rows.csv "
-        "(+lateral / +ventral / +anterior).\n\n" + "\n".join(md) + "\n")
+    md = []
+    for mode, head in (("grad", "Gradient-magnitude NCC (contrast-sign insensitive; primary)"),
+                       ("ncc", "Plain NCC on local-normalised intensities (contrast-sensitive; for reference)")):
+        rr = [d for d in allrows if d["mode"] == mode]
+        regs = [(d["region"], d["side"]) for d in rr if d["row"] == "a"]
+        hdr = ["row", "r vs JRC"] + [f"{g}_{s}" for g, s in regs] + ["median"]
+        md += [f"\n### {head}\n", "| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+        for k in ROWS:
+            ds = [d for d in rr if d["row"] == k]
+            cells = [f"{d['dist_um']:.0f}{'*' if d['at_edge'] else ''}" for d in ds]
+            md.append("| " + " | ".join([titles[k], f"{summ[f'r_vs_jrc_{k}']:.3f}"] + cells
+                                        + [f"{np.median([d['dist_um'] for d in ds]):.1f}"]) + " |")
+        summ[f"offset_median_um_{mode}"] = {k: float(np.median([d["dist_um"] for d in rr if d["row"] == k]))
+                                            for k in ROWS}
+    open(o(f"offsets_three_rows_{tag}.md"), "w").write(
+        "Offset distance (um) of each row's structure from the JRC2018F patch (JRC label bbox + 10 um), in JRC2018F "
+        "space, +/-16 um search, * = at the search edge. Signed components (+lateral / +ventral / +anterior) in the "
+        "csv.\n" + "\n".join(md) + "\n")
     log("offsets done")
 
-    # ---- figures
-    edges_vol = None
     disp = {"ref": disp_norm(jr, jmask), "a": disp_norm(va, jmask), "b": disp_norm(vb["depthnorm"], jmask),
             "c": disp_norm(vc, jmask)}
-    titles = {k: ROW_TITLE[k].format(run=run, bridge=brun) + (f"  r={summ[f'r_vs_jrc_{k}']:.3f}" if k in ROWS else "")
-              for k in ROW_TITLE}
+    tt = {k: titles[k] + (f"  r={summ[f'r_vs_jrc_{k}']:.3f}" if k in ROWS else "") for k in titles}
     for name, plane_labels, box_labels, pad in LEVELS:
         z = int(round(np.mean([np.argwhere(lab == ids[n])[:, 2].mean() for n in plane_labels])))
         lab2d = SR.view(lab, "coronal", z)
-        boxm = np.isin(lab2d, [ids[n] for n in box_labels])
-        yy, xx = np.nonzero(boxm)
+        yy, xx = np.nonzero(np.isin(lab2d, [ids[n] for n in box_labels]))
         H, W = lab2d.shape
         box = (max(yy.min() - pad, 0), min(yy.max() + pad + 1, H), max(xx.min() - pad, 0), min(xx.max() + pad + 1, W))
-        jr2 = SR.view(disp["ref"], "coronal", z)
-        edges = feature.canny(ndi.zoom(jr2, 1), sigma=1.2, low_threshold=0.08, high_threshold=0.18)
+        edges = feature.canny(SR.view(disp["ref"], "coronal", z), sigma=1.2, low_threshold=0.08, high_threshold=0.18)
         imgs = {k: SR.view(disp[k], "coronal", z) for k in disp}
-        in_plane = [i for i in np.unique(lab2d) if i > 0]
-        figure_level(name, z, box, imgs, lab2d, edges, o(f"compare_{name.replace(' ', '_')}.png"), titles, in_plane)
+        figure_level(name, z, box, imgs, lab2d, edges, o(f"compare_{tag}_{name.replace(' ', '_')}.png"), tt,
+                     [i for i in np.unique(lab2d) if i > 0])
     log("figures done")
-    with open(o("compose_summary.json"), "w") as f:
+    with open(o(f"compose_summary_{tag}.json"), "w") as f:
         json.dump(summ, f, indent=2)
-    print(open(o("offsets_three_rows.md")).read())
-    print(json.dumps(summ, indent=2))
+    print(open(o(f"offsets_three_rows_{tag}.md")).read())
+    return summ
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--run", default=None)
+    ap.add_argument("--labels", action="store_true", help="also pull JRC labels onto the meanbrain (off by default)")
+    a = ap.parse_args()
+    cfg = F.load_config(a.config)
+    run = a.run or cfg["fda_route_run"]
+    base = os.path.dirname(os.path.abspath(a.config))
+    absp = lambda k: os.path.normpath(os.path.join(base, cfg[k]))  # noqa: E731
+    t0 = time.time()
+    log = lambda s: print(f"[{time.time() - t0:5.0f}s] {s}", flush=True)  # noqa: E731
+    rd = os.path.join(cfg["outdir"], run)
+    fda = F.fda_2um(cfg)
+    raw = ants.image_read(F.bridge(cfg, "meanbrain_2um_stripped.nii.gz"))
+    warp, aff = os.path.join(rd, "syn_1Warp.nii.gz"), os.path.join(rd, "affine_stage.mat")
+    iwarp = os.path.join(rd, "syn_1InverseWarp.nii.gz")
+    f2m, f2m_ok = warp_coords(fda, raw, [warp, aff])                       # FDA voxel -> meanbrain point
+    m2f, m2f_ok = warp_coords(raw, fda, [aff, iwarp], inv=[True, False])   # meanbrain voxel -> FDA point
+    log("sweep-run coordinate maps done")
+    compose(cfg, absp, f2m, f2m_ok, m2f, m2f_ok, absp("compose_outdir"), f"fda_{run}", f"FDA route, {run}",
+            labels=a.labels, log=log, summ={"run": run})
 
 
 if __name__ == "__main__":

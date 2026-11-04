@@ -11,5 +11,6 @@
   "bifrost_h5": "../../jrc_bridge_work/inputs/bifrost/thresholded_FDA_to_JRC2018_female.h5",
   "bifrost_fwd_check": "../../jrc_bridge_work/bifrost_verify",
   "old_fda_in_jrc": "../../jrc_bridge_work/bifrost_verify/full2um_full_with_lobemask_2um.nii.gz",
-  "compose_outdir": "../../jrc_bridge_work/meanbrain_to_JRC_via_FDA"
+  "compose_outdir": "../../jrc_bridge_work/meanbrain_to_JRC_via_FDA",
+  "landmarks_outdir": "../../jrc_bridge_work/meanbrain_to_FDA_landmarks"
 }
