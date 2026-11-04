@@ -5,5 +5,11 @@
   "bridge_outdir": "../../jrc_bridge_work/YS300YS500_meanbrain_to_JRC2018F",
   "outdir": "../../jrc_bridge_work/meanbrain_to_FDA_sweep",
   "b1_file": "B1_meanbrain_to_luke_affine_fx1_Otsu_s2.txt",
-  "bridge_labels_in_meanbrain": "jrc_labels_in_meanbrain_withOL_fx1_Otsu_s2.nii.gz"
+  "bridge_labels_in_meanbrain": "jrc_labels_in_meanbrain_withOL_fx1_Otsu_s2.nii.gz",
+  "fda_route_run": "r18_flow5",
+  "compare_bridge_run": "withOL_fx1_Otsu_s2",
+  "bifrost_h5": "../../jrc_bridge_work/inputs/bifrost/thresholded_FDA_to_JRC2018_female.h5",
+  "bifrost_fwd_check": "../../jrc_bridge_work/bifrost_verify",
+  "old_fda_in_jrc": "../../jrc_bridge_work/bifrost_verify/full2um_full_with_lobemask_2um.nii.gz",
+  "compose_outdir": "../../jrc_bridge_work/meanbrain_to_JRC_via_FDA"
 }
