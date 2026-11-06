@@ -43,6 +43,18 @@ EXTRA = [
                   "peduncle/lobe junction): centre, in the plane where the EB is largest, fly's left"),
     ("EB_ring_R", "as EB_ring_L, fly's right"),
 ]
+# optic-lobe landmarks (per side): long-axis ends of LP and LO (PCA of the label; the long axes run mostly
+# dorso-ventrally, so the ends are named dorsal/ventral; "LO tip / base" = these two ends), a MED edge point, and three
+# points along the LO-LP gap (the dark curved band between lobula and lobula plate)
+OL = [("LP_end_dorsal", "dorsal end of the lobula plate long axis"),
+      ("LP_end_ventral", "ventral end of the lobula plate long axis"),
+      ("LO_end_dorsal", "dorsal end of the lobula long axis (LO tip/base)"),
+      ("LO_end_ventral", "ventral end of the lobula long axis (LO tip/base)"),
+      ("MED_edge_dorsal", "dorsal edge (dorsal-most point) of the medulla"),
+      ("LOLP_band_dorsal", "LO-LP gap (dark curved band between lobula and lobula plate): dorsal end"),
+      ("LOLP_band_mid", "LO-LP gap: middle"),
+      ("LOLP_band_ventral", "LO-LP gap: ventral end")]
+EXTRA += [(f"{nm}_{s}", f"{desc}, {'left' if s == 'L' else 'right'}") for nm, desc in OL for s in "LR"]
 LANDMARKS = PL.LANDMARKS + EXTRA
 IMAGES = ["mb", "fda"]
 # landmarks on structures that run antero-posteriorly (tubes): their AP coordinate is set by a plane rule, not by
