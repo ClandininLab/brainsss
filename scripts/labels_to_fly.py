@@ -300,7 +300,6 @@ def do_fly(a, dataset):
     out = os.path.join(fd, a.out_subdir)
     if os.path.exists(out) and not a.replace:
         sys.exit('{} exists; use --replace'.format(out))
-    os.makedirs(out, exist_ok=True)
     p = {'anat_mean': os.path.join(fd, 'anat_0', 'moco', 'anatomy_channel_1_moc_mean.nii'),
          'anat_clean': os.path.join(fd, 'anat_0', 'moco', 'anatomy_channel_1_moc_mean_clean.nii'),
          'func_mean': os.path.join(fd, 'func_0', 'moco', 'functional_channel_1_moc_mean.nii'),
@@ -308,6 +307,7 @@ def do_fly(a, dataset):
     missing = ['{}: {}'.format(k, v) for k, v in p.items() if not os.path.exists(v)]
     if missing:
         sys.exit('missing input(s), nothing written:\n  ' + '\n  '.join(missing))     # exit status 1
+    os.makedirs(out, exist_ok=True)
     p['anat_xml'] = find_xml(os.path.dirname(p['anat_mean']), 'anatomy.xml')
     p['func_xml'] = find_xml(os.path.join(fd, 'func_0', 'imaging'), 'functional.xml')
     anat_res = tuple(float(v) for v in a.anat_res.split(',')) if a.anat_res else get_resolution(p['anat_xml'])
