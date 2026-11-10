@@ -8,7 +8,8 @@ meanbrain (lobe_planes.json "native"). Refuses to run if the output folder exist
 Writes <jrc_bridge_work>/meanbrain_combined_labels/:
   meanbrain_combined_labels.nii.gz          uint16 on the 1 um drawing grid (668 x 313 x 241, fill_v3's header; voxel (i, j, k) = meanbrain point (i, j, k) um).
   meanbrain_combined_labels_native.nii.gz   the same, nearest neighbour on the native meanbrain grid (1024 x 480 x 241, 0.65282 x 0.65282 x 1 um, native header).
-  meanbrain_combined_labels_lut.csv         id, name, side, source, volume_um3 (1 um grid), voxels_native, volume_um3_native.
+  meanbrain_combined_labels_lut.csv         id, name, side, source, volume_um3 (1 um grid), voxels_native, volume_um3_native, certainty (drawn: the
+                                            drawn lobes; lower: paired JRC regions flagged in volumes_left_right.csv; standard: the rest).
   meanbrain_combined_labels.ctbl            Slicer colour table (drawn regions in the drawing colours).
   detached_pieces.csv                       central-label pieces of >= MIN_PIECE voxels that are not the label's largest piece (kept, listed).
   wrong_side_pieces_removed.csv             detached pieces of a paired label (_L/_R) whose centre is on the other side of the midline (removed).
@@ -114,6 +115,22 @@ def midline(comb, ids):
     return float(np.mean([(cx[ids[b + "_L"]] + cx[ids[b + "_R"]]) / 2 for b in bases if ids[b + "_L"] in cx and ids[b + "_R"] in cx]))
 
 
+def add_certainty(lut, lr):
+    """certainty: 'drawn' for the drawn lobes, 'lower' for paired JRC regions whose L/R ratio differs from JRC2018F's by > 10% (both sides), 'standard' otherwise."""
+    flagged = {r["region"] for r in lr if str(r["flag_gt_10pct"]) == "True"}
+    for r in lut:
+        base = r["name"][:-2] if r["name"][-2:] in ("_L", "_R") else r["name"]
+        r["certainty"] = "drawn" if r["source"].startswith("drawn") else ("lower" if base in flagged else "standard")
+    return lut
+
+
+def write_lut(path, lut):
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(lut[0]))
+        w.writeheader()
+        w.writerows(lut)
+
+
 def colour(i):
     """Distinct, deterministic colour for central labels (golden-ratio hue)."""
     import colorsys
@@ -124,11 +141,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
     ap.add_argument("--replace", action="store_true", help="move the current build into superseded_<time>/ and rebuild")
+    ap.add_argument("--lut-only", action="store_true", help="add/refresh the certainty column of the existing LUT from volumes_left_right.csv; nothing else")
     a = ap.parse_args()
     cfg, absp = config(a.config)
     root = absp("synthmorph_outdir")
     work = os.path.dirname(root)
     out = os.path.join(work, "meanbrain_combined_labels")
+    if a.lut_only:
+        lp = os.path.join(out, "meanbrain_combined_labels_lut.csv")
+        lut = [{k: v for k, v in r.items() if k != "certainty"} for r in csv.DictReader(open(lp))]
+        lr = list(csv.DictReader(open(os.path.join(out, "volumes_left_right.csv"))))
+        write_lut(lp, add_certainty(lut, lr))
+        print({c: sorted(r["name"] for r in lut if r["certainty"] == c) for c in ("drawn", "lower")})
+        return
     if os.path.exists(out):
         if not a.replace:
             sys.exit(f"{out} exists; not overwriting (use --replace to move the current build into superseded_<time>/)")
@@ -278,10 +303,6 @@ def main():
         src = "drawn (fill_v3)" if k in drawn_ids else "JRC2018F via s07 inverse (lobe-masked FDA labels)"
         lut.append({"id": k, "name": n, "side": side, "source": src, "volume_um3": int(vol.get(k, 0)), "voxels_native": int(nvol.get(k, 0)),
                     "volume_um3_native": round(float(nvol.get(k, 0)) * nsp[0] * nsp[1] * nsp[2], 1)})
-    with open(o("meanbrain_combined_labels_lut.csv"), "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(lut[0]))
-        w.writeheader()
-        w.writerows(lut)
     cols = {}
     with open(o("meanbrain_combined_labels.ctbl"), "w") as f:
         f.write("# Slicer colour table: id name R G B A\n0 background 0 0 0 0\n")
@@ -352,6 +373,7 @@ def main():
             w.writeheader()
             w.writerows(lr_detail)
 
+    write_lut(o("meanbrain_combined_labels_lut.csv"), add_certainty(lut, lr))
     md5_after = {k: md5(p) for k, p in inputs.items()}
     rep = {"inputs": inputs, "md5_before": md5_before, "md5_after": md5_after, "inputs_unchanged": md5_before == md5_after,
            "grid": {"shape": list(shape), "voxel_um": 1.0}, "native_grid": {"shape": list(nshape), "voxel_um": nsp},
