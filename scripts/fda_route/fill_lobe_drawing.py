@@ -7,7 +7,8 @@ Writes <drawing folder>/<version>/ (or --outdir):
   drawn_planes_clean.nii.gz             kept planes only (copies dropped, small stray pieces removed, small holes closed if the version says so).
   meanbrain_lobes_filled_labels.nii.gz  filled regions, same grid and values as the drawing (MED_L 1, LO_L 2, LP_L 3, MED_R 4, LO_R 5, LP_R 6).
   dropped_planes.csv, strays_removed.csv, holes_closed.csv, plane_areas.csv, region_summary.csv, leave_one_out.csv, fill_report.json,
-  horizontal_cut_LO.json, qc_filled_outlines.png; for versions after fill_v1 also compare_fill_v1_regions.csv and compare_fill_v1_leave_one_out.csv.
+  horizontal_cut_LO.json, qc_filled_outlines.png; pieces_removed.csv (fill_v3 on); with compare_with: compare_<it>_regions.csv,
+  compare_<it>_leave_one_out.csv and (fill_v3 on) changed_since_<it>.csv.
 --source: folder holding the two drawing files (default: the drawing folder). --outdir: write somewhere else (used to re-run fill_v1 from its input copy).
 
 Kept planes (VERSIONS below): per lobe, the plane positions drawn on; a region on a kept plane is kept unless listed in drop_regions for that plane.
@@ -18,6 +19,10 @@ Gaps enclosed by two or more regions are not holes of any one region and stay as
 Fill: per region, between consecutive kept planes a < z < b: signed distance d = edt(outside) - edt(inside) in the plane (1 um grid, negative inside), linear in z:
 d(z) = (1 - t) d_a + t d_b, t = (z - a) / (b - a); inside where d < 0. A voxel inside several regions goes to the one with the smallest d. Voxels of regions kept on that
 plane are never overwritten (counted as blocked). No extrapolation: each region stops at its first and last kept plane. Kept planes are copied unchanged.
+Small pieces (versions with remove_pieces_max > 0; corner contact does not connect): on kept planes before the fill and on every plane after it, 2D pieces
+(4-connected) of a region smaller than remove_pieces_max voxels that are not its largest piece on that plane; then, after the fill, 3D pieces (6-connected) of a
+region smaller than remove_pieces_max voxels. All set to background; listed in pieces_removed.csv.
+changed_since_<compare_with>.csv: region-on-plane differences between this input copy and the compared version's input copy.
 Leave-one-out: for each interior kept plane k of a region, refill k from the region's kept planes before and after it (that region alone) and compare with the drawn plane:
 Dice, and outline-to-outline distance in both directions pooled (median, p95, max), in um.
 """
@@ -44,8 +49,14 @@ VERSIONS = {
     # v2: new left planes every 5 um and 145/155; new right planes 25 and 145; right copy planes 39-139 edited by hand are kept, except the regions not edited there.
     "fill_v2": {"planes": {"L": sorted(KEEP_V1["L"] + [25, 45, 55, 65, 75, 85, 95, 105, 145, 155]),
                            "R": sorted(KEEP_V1["R"] + [25, 145, 39, 49, 59, 69, 79, 89, 99, 109, 119, 129, 139])},
-                "drop_regions": {"LP_R": [69, 79, 89, 99], "LO_R": [129, 139]}, "close_holes_max": 5},
+                "drop_regions": {"LP_R": [69, 79, 89, 99], "LO_R": [129, 139]}, "close_holes_max": 5, "compare_with": "fill_v1"},
 }
+# v3: new left planes 27, 29, 35; MED_L redrawn on copy plane 30 (LO_L, LP_L there still copies); MED_R and LO_R redrawn on copy plane 149.
+VERSIONS["fill_v3"] = {"planes": {"L": sorted(VERSIONS["fill_v2"]["planes"]["L"] + [27, 29, 30, 35]), "R": sorted(VERSIONS["fill_v2"]["planes"]["R"] + [149])},
+                       "drop_regions": dict(VERSIONS["fill_v2"]["drop_regions"], LO_L=[30], LP_L=[30]), "close_holes_max": 5, "remove_pieces_max": 5,
+                       "compare_with": "fill_v2"}
+FOUR = ndi.generate_binary_structure(2, 1)
+SIX = ndi.generate_binary_structure(3, 1)
 STRAY_UM2 = 20
 MARGIN = 6
 EIGHT = np.ones((3, 3), bool)
@@ -79,6 +90,20 @@ def outline_dist(a, b):
 def region_keep(spec, names, side_vals):
     """Kept planes per region value."""
     return {v: [z for z in spec["planes"][names[v][-1]] if z not in spec["drop_regions"].get(names[v], [])] for sd in side_vals for v in side_vals[sd]}
+
+
+def drop_small_2d(sl, v, max_vox, stage, z, log):
+    """Remove 4-connected pieces of v smaller than max_vox that are not the largest piece, in place on the 2D label slice sl."""
+    cc, n = ndi.label(sl == v, FOUR)
+    if n < 2:
+        return
+    sizes = np.bincount(cc.ravel())[1:]
+    big = int(np.argmax(sizes)) + 1
+    for k in range(1, n + 1):
+        if k != big and sizes[k - 1] < max_vox:
+            ij = np.argwhere(cc == k)
+            sl[cc == k] = 0
+            log.append({"stage": stage, "region_value": v, "z_um": z, "voxels": int(sizes[k - 1]), "x_um": ij[:, 0].tolist(), "y_um": ij[:, 1].tolist()})
 
 
 def write_csv(path, rows, fields=None):
@@ -143,7 +168,7 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
                 dropped.append({"lobe": sd, "region": names[v], "z_um": z, "voxels": int(m.sum()), "region_kept_on_plane_above": (z + 1) in kset[v],
                                 "voxels_not_same_label_on_plane_above": int((m & (drawn[:, :, z + 1] != v)).sum())})
     # ---- strays and small holes on kept planes
-    strays, holes = [], []
+    strays, holes, pieces_log = [], [], []
     for v, name in names.items():
         for z in keep_r[v]:
             m = clean[:, :, z] == v
@@ -156,6 +181,8 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
                         ij = np.argwhere(cc == k)
                         clean[:, :, z][cc == k] = 0
                         strays.append({"region": name, "z_um": z, "voxels": int(sizes[k - 1]), "x_um": ij[:, 0].tolist(), "y_um": ij[:, 1].tolist()})
+            if spec.get("remove_pieces_max"):
+                drop_small_2d(clean[:, :, z], v, spec["remove_pieces_max"], "kept plane, 2D 4-connected, before fill", z, pieces_log)
             if spec["close_holes_max"]:
                 m = clean[:, :, z] == v
                 hc, hn = ndi.label(ndi.binary_fill_holes(m) & ~m)
@@ -211,6 +238,22 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
             filled[bx[0]:bx[1], by[0]:by[1], z][put] = lab[put]
         overlap_vox[sd] = n_over
         blocked_vox[sd] = n_block
+    if spec.get("remove_pieces_max"):
+        mx = spec["remove_pieces_max"]
+        for v in names:
+            ks = region_planes[v]
+            for z in range(ks[0], ks[-1] + 1):
+                drop_small_2d(filled[:, :, z], v, mx, "any plane, 2D 4-connected, after fill", z, pieces_log)
+            cc, n = ndi.label(filled == v, SIX)
+            sizes = np.bincount(cc.ravel())[1:]
+            for k in np.nonzero(sizes < mx)[0] + 1:
+                ijk = np.argwhere(cc == k)
+                filled[cc == k] = 0
+                pieces_log.append({"stage": "3D 6-connected, after fill", "region_value": v, "z_um": ijk[:, 2].tolist(), "voxels": len(ijk),
+                                   "x_um": ijk[:, 0].tolist(), "y_um": ijk[:, 1].tolist()})
+    for r in pieces_log:
+        r["region"] = names[r.pop("region_value")]
+        r["on_kept_plane"] = all(z in kset[[v for v in names if names[v] == r["region"]][0]] for z in np.atleast_1d(r["z_um"]))
     nib.save(nib.Nifti1Image(filled, im.affine, im.header), os.path.join(out, "meanbrain_lobes_filled_labels.nii.gz"))
 
     # ---- checks
@@ -223,10 +266,11 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
         zr = range(ks[0], ks[-1] + 1)
         empty = [z for z in zr if areas[z] == 0]
         outside = int(m.sum() - m[:, :, ks[0]:ks[-1] + 1].sum())
-        pieces2d = {}
+        pieces2d, pieces4 = {}, {}
         for z in zr:
             n = ndi.label(m[:, :, z], EIGHT)[1]
             pieces2d[z] = n
+            pieces4[z] = ndi.label(m[:, :, z], FOUR)[1]
             area_rows.append({"region": name, "z_um": z, "kept_plane": z in ks, "area_um2": int(areas[z]), "pieces_2d": n})
         jumps = [(abs(int(areas[z + 1]) - int(areas[z])), z, z + 1) for z in range(ks[0], ks[-1])]
         ratios = [(max(areas[z + 1], areas[z]) / max(min(areas[z + 1], areas[z]), 1), z, z + 1) for z in range(ks[0], ks[-1])]
@@ -240,6 +284,9 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
                         "planes_with_gt1_piece_2d": str([z for z, n in pieces2d.items() if n > 1]),
                         "largest_area_jump_um2": j[0], "largest_jump_planes": f"{j[1]}-{j[2]}", "largest_area_ratio": round(float(r[0]), 2),
                         "largest_ratio_planes": f"{r[1]}-{r[2]}"})
+        if spec.get("remove_pieces_max"):
+            summary[-1]["planes_with_gt1_piece_2d_4conn"] = str([z for z, n in pieces4.items() if n > 1])
+            summary[-1]["components_6conn_lt_remove_max"] = int((np.bincount(cc6.ravel())[1:] < spec["remove_pieces_max"]).sum())
         for i in range(1, len(ks) - 1):
             p, k, n = ks[i - 1], ks[i], ks[i + 1]
             t = (k - p) / float(n - p)
@@ -261,6 +308,10 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
            "strays_removed": strays, "holes_closed": [h for h in holes if h["closed"]], "holes_left": [h for h in holes if not h["closed"]],
            "region_planes": {names[v]: ks for v, ks in region_planes.items()}, "voxels_inside_more_than_one_region": overlap_vox,
            "filled_voxels_blocked_by_kept_region": blocked_vox, "labels_overlap_check": "single label volume"}
+    if spec.get("remove_pieces_max"):
+        rep["remove_pieces_max"] = spec["remove_pieces_max"]
+        rep["pieces_removed"] = [{k: r[k] for k in ("stage", "region", "z_um", "voxels", "on_kept_plane")} for r in pieces_log]
+        write_csv(os.path.join(out, "pieces_removed.csv"), pieces_log)
     json.dump(rep, open(os.path.join(out, "fill_report.json"), "w"), indent=1)
     loo_fields = ["region", "z_um", "from_planes", "gap_um", "area_drawn_um2", "area_refilled_um2", "dice", "outline_median_um", "outline_p95_um", "outline_max_um"]
     write_csv(os.path.join(out, "dropped_planes.csv"), dropped)
@@ -273,28 +324,44 @@ def fill(src_dir, d, out, version, spec, names, side_vals):
     for r in summary:
         print(r)
 
-    # ---- side by side with fill_v1
-    v1 = os.path.join(d, "fill_v1")
-    if version != "fill_v1" and os.path.isdir(v1):
-        s1 = {r["region"]: r for r in csv.DictReader(open(os.path.join(v1, "region_summary.csv")))}
+    # ---- side by side with the compared version
+    prev = spec.get("compare_with")
+    pdir = os.path.join(d, prev) if prev else None
+    if prev and os.path.isdir(pdir):
+        tp, tv = prev.replace("fill_", ""), version.replace("fill_", "")
+        s1 = {r["region"]: r for r in csv.DictReader(open(os.path.join(pdir, "region_summary.csv")))}
         comp = []
         for r in summary:
             for k in r:
                 if k != "region":
-                    comp.append({"region": r["region"], "metric": k, "fill_v1": s1[r["region"]][k], version: r[k]})
-        write_csv(os.path.join(out, "compare_fill_v1_regions.csv"), comp)
-        l1 = {(r["region"], int(r["z_um"])): r for r in csv.DictReader(open(os.path.join(v1, "leave_one_out.csv")))}
+                    comp.append({"region": r["region"], "metric": k, prev: s1[r["region"]].get(k, ""), version: r[k]})
+        write_csv(os.path.join(out, f"compare_{prev}_regions.csv"), comp)
+        l1 = {(r["region"], int(r["z_um"])): r for r in csv.DictReader(open(os.path.join(pdir, "leave_one_out.csv")))}
         l2 = {(r["region"], r["z_um"]): r for r in loo}
         order = [n for n in names.values()]
         rows = []
         for key in sorted(set(l1) | set(l2), key=lambda x: (order.index(x[0]), x[1])):
             row = {"region": key[0], "z_um": key[1]}
-            for tag, src_rows in (("v1", l1), ("v2", l2)):
+            for tag, src_rows in ((tp, l1), (tv, l2)):
                 r = src_rows.get(key, {})
                 for f in loo_fields[2:]:
                     row[f"{f}_{tag}"] = r.get(f, "")
             rows.append(row)
-        write_csv(os.path.join(out, "compare_fill_v1_leave_one_out.csv"), rows)
+        write_csv(os.path.join(out, f"compare_{prev}_leave_one_out.csv"), rows)
+        if version != "fill_v2":       # fill_v2 predates this table
+            old = np.asarray(nib.load(os.path.join(pdir, "input_copy", "meanbrain_lobes_drawn_labels.nii.gz")).dataobj).astype(np.int16)
+            pk = region_keep(VERSIONS[prev], names, side_vals)
+            ch = []
+            for v, name in names.items():
+                for z in np.nonzero(((old == v) != (drawn == v)).any((0, 1)))[0].tolist():
+                    a, b = old[:, :, z] == v, drawn[:, :, z] == v
+                    row = {"lobe": name[-1], "region": name, "z_um": z, f"kept_in_{prev}": z in pk[v], f"kept_in_{version}": z in kset[v],
+                           f"area_{prev}_input": int(a.sum()), "area_now": int(b.sum()), "added": int((b & ~a).sum()), "removed": int((a & ~b).sum())}
+                    if a.any() and b.any():
+                        row["dice"] = round(float(2 * (a & b).sum() / (a.sum() + b.sum())), 3)
+                        row["outline_median_um"], _, row["outline_max_um"] = (round(x, 1) for x in outline_dist(a, b))
+                    ch.append(row)
+            write_csv(os.path.join(out, f"changed_since_{prev}.csv"), ch)
 
 
 def lo_cut(filled, y, val, zr):
@@ -390,13 +457,14 @@ def figure(d, out, version, spec, plan, names, colours, side_vals):
     fig.savefig(png, dpi=150, facecolor="black")
     plt.close(fig)
 
-    # ---- LO in the horizontal cut, z LO_CUT_Z; also fill_v1 at the same y when it exists
+    # ---- LO in the horizontal cut, z LO_CUT_Z; also the compared version at the same y when it exists
     lo_val = {sd: [v for v in side_vals[sd] if names[v].startswith("LO")][0] for sd in "LR"}
     cut = {"z_range": list(LO_CUT_Z), "y_um": ymid, version: {names[lo_val[sd]]: lo_cut(filled, ymid[sd], lo_val[sd], LO_CUT_Z) for sd in "LR"}}
-    v1 = os.path.join(d, "fill_v1", "meanbrain_lobes_filled_labels.nii.gz")
-    if version != "fill_v1" and os.path.exists(v1):
+    prev = spec.get("compare_with")
+    v1 = os.path.join(d, prev, "meanbrain_lobes_filled_labels.nii.gz") if prev else ""
+    if prev and os.path.exists(v1):
         f1 = np.asarray(nib.load(v1).dataobj).astype(np.int16)
-        cut["fill_v1_same_y"] = {names[lo_val[sd]]: lo_cut(f1, ymid[sd], lo_val[sd], LO_CUT_Z) for sd in "LR"}
+        cut[f"{prev}_same_y"] = {names[lo_val[sd]]: lo_cut(f1, ymid[sd], lo_val[sd], LO_CUT_Z) for sd in "LR"}
     json.dump(cut, open(os.path.join(out, "horizontal_cut_LO.json"), "w"), indent=1)
     print(png, json.dumps(cut))
 
