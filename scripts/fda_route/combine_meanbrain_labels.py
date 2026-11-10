@@ -1,22 +1,30 @@
 """One combined label set in meanbrain space: JRC2018F central-brain labels pulled through the inverse of s07, plus the hand-drawn optic lobes (fill_v3).
 
-    python combine_meanbrain_labels.py --config config_synthmorph.json
+    python combine_meanbrain_labels.py --config config_synthmorph.json [--replace]
 
 Reads (never writes): meanbrain_lobe_drawing/fill_v3/meanbrain_lobes_filled_labels.nii.gz, bifrost_verify/jrc_labels_in_fda_space_1um_lobemask.nii.gz,
 meanbrain_to_FDA_synthmorph/s07/{affine_stage.mat, bifrost/transform.h5}, meanbrain_brainmask_2um_withOL.nii.gz, jrc2018f_neuropil_label_names.csv, the native
-meanbrain (lobe_planes.json "native"). Refuses to run if the output folder exists.
+meanbrain (lobe_planes.json "native"). Refuses to run if the output folder exists, unless --replace (the current build is moved into superseded_<time>/).
 Writes <jrc_bridge_work>/meanbrain_combined_labels/:
   meanbrain_combined_labels.nii.gz          uint16 on the 1 um drawing grid (668 x 313 x 241, fill_v3's header; voxel (i, j, k) = meanbrain point (i, j, k) um).
   meanbrain_combined_labels_native.nii.gz   the same, nearest neighbour on the native meanbrain grid (1024 x 480 x 241, 0.65282 x 0.65282 x 1 um, native header).
   meanbrain_combined_labels_lut.csv         id, name, side, source, volume_um3 (1 um grid), voxels_native, volume_um3_native.
   meanbrain_combined_labels.ctbl            Slicer colour table (drawn regions in the drawing colours).
   detached_pieces.csv                       central-label pieces of >= MIN_PIECE voxels that are not the label's largest piece (kept, listed).
+  wrong_side_pieces_removed.csv             detached pieces of a paired label (_L/_R) whose centre is on the other side of the midline (removed).
+  volumes_left_right.csv                    L and R volume per paired region, its L/R ratio, JRC2018F's own L/R ratio (voxels in its 2 um label file), the
+                                            difference in %, a flag where it exceeds 10%, and for flagged regions the side that is larger than JRC's ratio
+                                            implies, the excess (um3) and where it sits (see below); volumes_left_right_mirror_detail.csv lists all of it.
   combine_report.json                       input md5 (before and after), counts, checks.   qc_combined_labels.png
 Central labels: meanbrain voxel m (um) -> s07 affine^-1 -> FDA 2 um voxel -> SynthMorph^-1 (damped Newton, as synthmorph_compose) -> FDA point -> nearest
 neighbour in the lobe-masked FDA labels. Only voxels inside the meanbrain brain mask (2 um mask read at the 1 um voxel by linear interpolation, >= 0.5).
 Optic-lobe JRC labels (MED, LO, LP both sides, unnamed_2, unnamed_52) are dropped everywhere. The drawn regions are then written over everything, with the
 JRC id of the same name (MED_L 71, LO_L 53, LP_L 69, MED_R 25, LO_R 3, LP_R 22). Last, each central label's 6-connected pieces smaller than MIN_PIECE voxels
-(other than its largest) are set to 0. Drawn regions are copied unchanged and not clipped to the mask.
+(other than its largest) are set to 0; then detached pieces of paired labels whose centre lies on the other side of the midline (mean over paired labels
+of the midpoint between left and right centroids) are set to 0. Drawn regions are copied unchanged and not clipped to the mask.
+Where the extra volume sits (flagged regions): the label map is mirrored about the midline (x -> 2 * midline - x). For region X larger on side S than
+JRC2018F's ratio implies: net per region N = (voxels of X_S whose mirror point is N on the other side) - (voxels of X on the other side whose mirror point is N
+on side S). excess_um3 = V(X_S) - V(X_other) * J(X_S) / J(X_other).
 """
 import argparse
 import csv
@@ -84,6 +92,28 @@ def pull_central(vox, root, lab_fda, lab_affine, log):
     return got, res
 
 
+def pieces(comb, k):
+    """6-connected pieces of label k inside its bounding box: (slice, piece image, sizes)."""
+    sl = ndi.find_objects((comb == k).astype(np.int8))[0]
+    cc, _ = ndi.label(comb[sl] == k, SIX)
+    return sl, cc, np.bincount(cc.ravel())[1:]
+
+
+def piece_row(nm, k, ijk, largest):
+    return {"label": nm, "id": k, "voxels_um3": len(ijk), "largest_piece_um3": largest, "x_um": f"{ijk[:, 0].min()}-{ijk[:, 0].max()}",
+            "y_um": f"{ijk[:, 1].min()}-{ijk[:, 1].max()}", "z_um": f"{ijk[:, 2].min()}-{ijk[:, 2].max()}",
+            "centre_um": [round(float(x), 1) for x in ijk.mean(0)]}
+
+
+def midline(comb, ids):
+    """Mean over paired labels of the midpoint between the left and right centroids (x, um)."""
+    cx = {}
+    for k in set(np.unique(comb).tolist()) - {0}:
+        cx[k] = float(np.argwhere(comb == k)[:, 0].mean())
+    bases = [n[:-2] for n in ids if n.endswith("_L") and n[:-2] + "_R" in ids]
+    return float(np.mean([(cx[ids[b + "_L"]] + cx[ids[b + "_R"]]) / 2 for b in bases if ids[b + "_L"] in cx and ids[b + "_R"] in cx]))
+
+
 def colour(i):
     """Distinct, deterministic colour for central labels (golden-ratio hue)."""
     import colorsys
@@ -93,14 +123,21 @@ def colour(i):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--replace", action="store_true", help="move the current build into superseded_<time>/ and rebuild")
     a = ap.parse_args()
     cfg, absp = config(a.config)
     root = absp("synthmorph_outdir")
     work = os.path.dirname(root)
     out = os.path.join(work, "meanbrain_combined_labels")
     if os.path.exists(out):
-        sys.exit(f"{out} exists; not overwriting")
-    os.makedirs(out)
+        if not a.replace:
+            sys.exit(f"{out} exists; not overwriting (use --replace to move the current build into superseded_<time>/)")
+        keep = os.path.join(out, "superseded_" + time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(keep)
+        for n in os.listdir(out):
+            if not n.startswith("superseded_") and os.path.join(out, n) != keep:
+                os.rename(os.path.join(out, n), os.path.join(keep, n))
+    os.makedirs(out, exist_ok=True)
     t0 = time.time()
     log = lambda s: print(f"[{time.time() - t0:6.0f}s] {s}", flush=True)  # noqa: E731
     o = lambda n: os.path.join(out, n)  # noqa: E731
@@ -113,7 +150,8 @@ def main():
               "fda_labels_lobemask": os.path.join(absp("bifrost_fwd_check"), "jrc_labels_in_fda_space_1um_lobemask.nii.gz"),
               "s07_affine": os.path.join(root, "s07", "affine_stage.mat"), "s07_transform_h5": os.path.join(root, "s07", "bifrost", "transform.h5"),
               "meanbrain_brainmask_2um": F.bridge(cfg, "meanbrain_brainmask_2um_withOL.nii.gz"),
-              "jrc_label_names": F.bridge(cfg, "jrc2018f_neuropil_label_names.csv"), "native_meanbrain": plan["native"]}
+              "jrc_label_names": F.bridge(cfg, "jrc2018f_neuropil_label_names.csv"), "native_meanbrain": plan["native"],
+              "jrc2018f_labels_2um": F.bridge(cfg, "jrc2018f_neuropil_labels_2um.nii.gz")}
     md5_before = {k: md5(p) for k, p in inputs.items()}
     log("input md5 done")
 
@@ -156,31 +194,39 @@ def main():
             if k:
                 overlap.append({"drawn": n, "jrc": name[int(k)], "voxels": int(c)})
         comb[m] = ids[n]
-    # ---- small detached central pieces
-    removed, detached = [], []
+    # ---- small detached central pieces, then pieces on the wrong side of the midline, then list what is left
     drawn_ids = {ids[n] for n in seg_name.values()}
-    for k in sorted(set(np.unique(comb).tolist()) - {0} - drawn_ids):
-        sl = ndi.find_objects((comb == k).astype(np.int8))[0]
-        sub = comb[sl] == k
-        cc, n = ndi.label(sub, SIX)
-        if n < 2:
+    central_ids = sorted(set(np.unique(comb).tolist()) - {0} - drawn_ids)
+    removed = []
+    for k in central_ids:
+        sl, cc, sizes = pieces(comb, k)
+        small = np.nonzero(sizes < MIN_PIECE)[0]
+        small = small[small != np.argmax(sizes)]
+        if len(small):
+            comb[sl][np.isin(cc, small + 1)] = 0
+        removed.append({"label": name[k], "pieces_lt_min": int(len(small)), "voxels": int(sizes[small].sum())})
+    mid_x = midline(comb, ids)
+    wrong_side = []
+    for k in central_ids:
+        if name[k][-2:] not in ("_L", "_R"):
             continue
-        sizes = np.bincount(cc.ravel())[1:]
-        big = int(np.argmax(sizes)) + 1
-        n_small = v_small = 0
-        for p in range(1, n + 1):
-            if p == big:
+        sl, cc, sizes = pieces(comb, k)
+        off = np.array([s.start for s in sl])
+        for p in range(1, len(sizes) + 1):
+            if p == int(np.argmax(sizes)) + 1:
                 continue
-            if sizes[p - 1] < MIN_PIECE:
-                comb[sl][cc == p] = 0
-                n_small += 1
-                v_small += int(sizes[p - 1])
-            else:
-                ijk = np.argwhere(cc == p) + np.array([s.start for s in sl])
-                detached.append({"label": name[k], "id": k, "voxels_um3": int(sizes[p - 1]), "largest_piece_um3": int(sizes[big - 1]),
-                                 "x_um": f"{ijk[:, 0].min()}-{ijk[:, 0].max()}", "y_um": f"{ijk[:, 1].min()}-{ijk[:, 1].max()}",
-                                 "z_um": f"{ijk[:, 2].min()}-{ijk[:, 2].max()}", "centre_um": [round(float(x), 1) for x in ijk.mean(0)]})
-        removed.append({"label": name[k], "pieces_lt_min": n_small, "voxels": v_small})
+            ijk = np.argwhere(cc == p) + off
+            cx = float(ijk[:, 0].mean())
+            if (name[k].endswith("_L") and cx > mid_x) or (name[k].endswith("_R") and cx < mid_x):    # x increases toward the fly's right
+                comb[tuple(ijk.T)] = 0
+                wrong_side.append(piece_row(name[k], k, ijk, int(sizes.max())))
+    detached = []
+    for k in central_ids:
+        sl, cc, sizes = pieces(comb, k)
+        off = np.array([s.start for s in sl])
+        for p in range(1, len(sizes) + 1):
+            if p != int(np.argmax(sizes)) + 1:
+                detached.append(piece_row(name[k], k, np.argwhere(cc == p) + off, int(sizes.max())))
     detached.sort(key=lambda r: -r["voxels_um3"])
     log("combined")
 
@@ -217,8 +263,7 @@ def main():
 
     # ---- LUT, colour table
     cx = {k: float(np.argwhere(comb == k)[:, 0].mean()) for k in set(np.unique(comb).tolist()) - {0}}
-    pairs = [(n[:-2]) for n in ids if n.endswith("_L") and n[:-2] + "_R" in ids]
-    mid_x = float(np.mean([(cx[ids[b + "_L"]] + cx[ids[b + "_R"]]) / 2 for b in pairs if ids[b + "_L"] in cx and ids[b + "_R"] in cx]))
+    mid_final = midline(comb, ids)
     vol = dict(zip(*np.unique(comb[comb > 0], return_counts=True)))
     nvol = dict(zip(*np.unique(nat[nat > 0], return_counts=True)))
     lut = []
@@ -229,7 +274,7 @@ def main():
         elif n in UNPAIRED:
             side = "midline"
         else:
-            side = "L" if cx[k] < mid_x else "R"     # x increases toward the fly's right
+            side = "L" if cx[k] < mid_final else "R"     # x increases toward the fly's right
         src = "drawn (fill_v3)" if k in drawn_ids else "JRC2018F via s07 inverse (lobe-masked FDA labels)"
         lut.append({"id": k, "name": n, "side": side, "source": src, "volume_um3": int(vol.get(k, 0)), "voxels_native": int(nvol.get(k, 0)),
                     "volume_um3_native": round(float(nvol.get(k, 0)) * nsp[0] * nsp[1] * nsp[2], 1)})
@@ -250,16 +295,62 @@ def main():
             w.writeheader()
             w.writerows(detached)
 
-    # ---- left vs right volumes
-    lr = []
+    with open(o("wrong_side_pieces_removed.csv"), "w", newline="") as f:
+        if wrong_side:
+            w = csv.DictWriter(f, fieldnames=list(wrong_side[0]))
+            w.writeheader()
+            w.writerows(wrong_side)
+
+    # ---- left vs right volumes, next to JRC2018F's own ratio (voxel counts in its 2 um label file)
+    jl = np.asarray(nib.load(inputs["jrc2018f_labels_2um"]).dataobj).astype(np.int32)
+    jvox = dict(zip(*np.unique(jl[jl > 0], return_counts=True)))
+    nxm = shape[0]
+    xm = np.rint(2 * mid_final - np.arange(nxm)).astype(int)
+    okm = (xm >= 0) & (xm < nxm)
+    mirror = np.zeros_like(comb)
+    mirror[okm] = comb[xm[okm]]      # label at the mirror point (x -> 2 * midline - x)
+    base = lambda n: n[:-2] if n[-2:] in ("_L", "_R") else n  # noqa: E731
+    lr, lr_detail = [], []
     for b in sorted({r["name"][:-2] for r in lut if r["side"] in "LR" and r["name"][-2:] in ("_L", "_R")}):
         vl, vr = int(vol.get(ids.get(b + "_L", -1), 0)), int(vol.get(ids.get(b + "_R", -1), 0))
-        lr.append({"region": b, "source": "drawn" if ids.get(b + "_L") in drawn_ids else "JRC", "L_um3": vl, "R_um3": vr,
-                   "L_over_R": round(vl / vr, 3) if vr else None})
+        jlv, jrv = int(jvox.get(ids[b + "_L"], 0)), int(jvox.get(ids[b + "_R"], 0))
+        ours, theirs = vl / vr, jlv / jrv
+        diff = 100.0 * (ours / theirs - 1.0)
+        row = {"region": b, "source": "drawn" if ids.get(b + "_L") in drawn_ids else "JRC", "L_um3": vl, "R_um3": vr, "L_over_R": round(ours, 3),
+               "jrc2018f_L_vox2um": jlv, "jrc2018f_R_vox2um": jrv, "jrc2018f_L_over_R": round(theirs, 3), "ratio_diff_pct": round(diff, 1),
+               "flag_gt_10pct": abs(diff) > 10.0}
+        if abs(diff) > 10.0:
+            S, Oth = ("L", "R") if ours > theirs else ("R", "L")
+            vS, vO = (vl, vr) if S == "L" else (vr, vl)
+            jS, jO = (jlv, jrv) if S == "L" else (jrv, jlv)
+            row["side_larger_than_jrc_ratio"] = S
+            row["excess_um3"] = int(round(vS - vO * jS / jO))
+            # where: voxels of b_S whose mirror point is another region, minus voxels of b_other whose mirror point is that region on side S
+            net = {}
+            mS, mO = comb == ids[b + "_" + S], comb == ids[b + "_" + Oth]
+            def key(k):
+                if k == 0:
+                    return "unlabelled"
+                return f"{b} itself (reaches across the midline)" if base(name[int(k)]) == b else base(name[int(k)])
+            for k, c in zip(*np.unique(mirror[mS & (mirror != ids[b + "_" + Oth])], return_counts=True)):
+                net[key(k)] = net.get(key(k), 0) + int(c)
+            for k, c in zip(*np.unique(mirror[mO & (mirror != ids[b + "_" + S])], return_counts=True)):
+                net[key(k)] = net.get(key(k), 0) - int(c)
+            top = sorted(net.items(), key=lambda x: -x[1])
+            row["mirror_net_top3_um3"] = "; ".join(f"{n} {v}" for n, v in top[:3])
+            for n, v in top:
+                lr_detail.append({"region": b, "side_larger": S, "mirror_region": n, "net_um3": v})
+        lr.append(row)
+    keys = list(dict.fromkeys(k for r in lr for k in r))
     with open(o("volumes_left_right.csv"), "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(lr[0]))
+        w = csv.DictWriter(f, fieldnames=keys, restval="")
         w.writeheader()
         w.writerows(lr)
+    with open(o("volumes_left_right_mirror_detail.csv"), "w", newline="") as f:
+        if lr_detail:
+            w = csv.DictWriter(f, fieldnames=list(lr_detail[0]))
+            w.writeheader()
+            w.writerows(lr_detail)
 
     md5_after = {k: md5(p) for k, p in inputs.items()}
     rep = {"inputs": inputs, "md5_before": md5_before, "md5_after": md5_after, "inputs_unchanged": md5_before == md5_after,
@@ -268,7 +359,8 @@ def main():
            "mask_voxels": int(mask.sum()), "inverse_residual": resid, "jrc_labels_pulled_um3": pulled_counts,
            "dropped_optic_jrc": OPTIC_JRC, "drawn_over_central_voxels": overlap, "min_piece_voxels": MIN_PIECE, "small_pieces_removed": removed,
            "small_pieces_removed_total": {"pieces": sum(r["pieces_lt_min"] for r in removed), "voxels": sum(r["voxels"] for r in removed)},
-           "detached_pieces_kept": len(detached), "midline_x_um": round(mid_x, 1), "checks": checks, "n_labels": len(lut),
+           "detached_pieces_kept": len(detached), "midline_x_um_for_wrong_side_test": round(mid_x, 2), "midline_x_um": round(mid_final, 2),
+           "wrong_side_pieces_removed": wrong_side, "wrong_side_removed_total_um3": sum(r["voxels_um3"] for r in wrong_side), "checks": checks, "n_labels": len(lut),
            "voxels_labelled_1um": int((comb > 0).sum()), "voxels_labelled_native": int((nat > 0).sum())}
     json.dump(rep, open(o("combine_report.json"), "w"), indent=1)
     figure(o, comb, im_n, cols, drawn_ids, name, seg_col)
