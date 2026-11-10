@@ -178,7 +178,7 @@ def save_overlay(template, fly, stage, png_file):
     plt.close(fig)
 
 
-def linka_old_vs_new(fly, old_dir, new_dir, out_png):
+def linka_old_vs_new(fly, old_dir, new_dir, out_png, note=None):
     """Old check_david_a2a overlay_syn.png above the new one; correlations of the old and new fly_to_template_syn.nii with each other and with the
     template, over voxels where both warped flies are > 0."""
     old_png, new_png = os.path.join(old_dir, 'overlay_syn.png'), os.path.join(new_dir, 'overlay_syn.png')
@@ -201,7 +201,10 @@ def linka_old_vs_new(fly, old_dir, new_dir, out_png):
         ax.set_title(ttl, fontsize=13)
         ax.axis('off')
     txt = ', '.join('{} {}'.format(k, round(v, 4) if isinstance(v, float) else v) for k, v in stats.items() if k.startswith('corr') or k == 'voxels')
-    fig.suptitle('{}: SyN overlays, red = fly, green = template. {}'.format(fly, txt or 'no old fly_to_template_syn.nii to compare'), fontsize=12)
+    title = '{}: SyN overlays, red = fly, green = template. {}'.format(fly, txt or 'no old fly_to_template_syn.nii to compare')
+    if note:
+        title += '\nNote: ' + note
+    fig.suptitle(title, fontsize=12)
     fig.tight_layout()
     fig.savefig(out_png, dpi=110, bbox_inches='tight')
     plt.close(fig)
@@ -302,9 +305,9 @@ def do_fly(a, dataset):
          'anat_clean': os.path.join(fd, 'anat_0', 'moco', 'anatomy_channel_1_moc_mean_clean.nii'),
          'func_mean': os.path.join(fd, 'func_0', 'moco', 'functional_channel_1_moc_mean.nii'),
          'labels': os.path.join(a.labels_dir, LABELS), 'lut': os.path.join(a.labels_dir, LUT)}
-    for k, v in p.items():
-        if not os.path.exists(v):
-            sys.exit('missing {}: {}'.format(k, v))
+    missing = ['{}: {}'.format(k, v) for k, v in p.items() if not os.path.exists(v)]
+    if missing:
+        sys.exit('missing input(s), nothing written:\n  ' + '\n  '.join(missing))     # exit status 1
     p['anat_xml'] = find_xml(os.path.dirname(p['anat_mean']), 'anatomy.xml')
     p['func_xml'] = find_xml(os.path.join(fd, 'func_0', 'imaging'), 'functional.xml')
     anat_res = tuple(float(v) for v in a.anat_res.split(',')) if a.anat_res else get_resolution(p['anat_xml'])
@@ -324,7 +327,7 @@ def do_fly(a, dataset):
         log('running link A (Affine then SyN), as check_david_a2a.py')
         la = run_linka(a.template, anat_clean, anat_res, a.flip_z, os.path.join(out, 'linkA_transforms'))
         linka_src = 'run here'
-        linka_qc = linka_old_vs_new(fly, os.path.join(fd, a.linka_subdir), os.path.join(out, 'linkA_transforms'), os.path.join(out, 'qc_linkA_old_vs_new.png'))
+        linka_qc = linka_old_vs_new(fly, os.path.join(fd, a.linka_subdir), os.path.join(out, 'linkA_transforms'), os.path.join(out, 'qc_linkA_old_vs_new.png'), a.note)
         log('link A old vs new: {}'.format(linka_qc))
     f2 = None if a.run_f2a else (find_transforms(os.path.join(fd, 'warp', 'func-to-anat_invtransforms_2umiso'), need_warp=False) or
                                  find_transforms(os.path.join(fd, 'warp', 'func-to-anat_fwdtransforms_2umiso'), need_warp=False))
@@ -387,7 +390,7 @@ def do_fly(a, dataset):
     files = {k: v for k, v in p.items()}
     files.update({'linkA_affine': la['affine'], 'linkA_inverse_warp': la['inverse_warp'], 'func2anat_affine': f2['affine']})
     rep = {'fly': fly, 'files': files, 'md5': {k: md5(v) for k, v in files.items() if v and os.path.isfile(v)}, 'linkA_source': linka_src,
-           'func2anat_source': f2a_src, 'linkA_old_vs_new': linka_qc, 'flip_z': a.flip_z, 'interpolator': a.interp,
+           'func2anat_source': f2a_src, 'linkA_old_vs_new': linka_qc, 'note': a.note, 'flip_z': a.flip_z, 'interpolator': a.interp,
            'anat_res_linkA_um': anat_res, 'anat_res_func2anat_um': RES_ANAT_F2A, 'func_res_func2anat_um': RES_FUNC_F2A, 'func_res_xml_um': func_res_xml,
            'res_mismatch_xml_vs_func2anat': {'anat': [round(x - y, 4) for x, y in zip(anat_res, RES_ANAT_F2A)],
                                              'func': [round(x - y, 4) for x, y in zip(func_res_xml, RES_FUNC_F2A)]},
@@ -461,10 +464,13 @@ def main():
     ap.add_argument('--run-f2a-if-missing', action='store_true')
     ap.add_argument('--interp', default='nearestNeighbor', choices=['nearestNeighbor', 'genericLabel'])
     ap.add_argument('--replace', action='store_true')
+    ap.add_argument('--note', help='free text written into labels_to_fly_report.json and the title of qc_linkA_old_vs_new.png')
     ap.add_argument('--summary-out', help='default: <later_path from --settings>/meanbrain_labels_v1_summary')
     ap.add_argument('--dataset-path', help='overrides dataset_path from --settings (local tests only)')
     a = ap.parse_args()
     settings = json.load(open(a.settings)) if os.path.exists(a.settings) else {}
+    if not (a.dataset_path or 'dataset_path' in settings):
+        sys.exit('no dataset_path: settings file {} missing or without dataset_path'.format(a.settings))
     dataset = a.dataset_path or settings['dataset_path']
     if a.mode == 'summary' and not a.summary_out:
         a.summary_out = os.path.join(settings['later_path'], 'meanbrain_labels_v1_summary')

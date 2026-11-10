@@ -24,6 +24,9 @@ LABELS_DIR=/oak/stanford/groups/trc/data/Yandan/2P_Imaging/anat_templates/david_
 TEMPLATE=/oak/stanford/groups/trc/data/Yandan/2P_Imaging/anat_templates/david_atlases/YS300YS500_subvolume41_meanbrain/template_syn2_channel_1_centred.nii
 RUN_LINKA=1
 RUN_F2A=1
+declare -A NOTES=(
+    [fly_005]="old link A (overlay_syn.png, fly_to_template_syn.nii) was made from the anat_0/moco before it was re-made on Nov 2; old vs new may differ for that reason"
+)
 
 date
 ml python/3.6
@@ -31,12 +34,19 @@ export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=$SLURM_CPUS_PER_TASK
 
 if [ "$1" == "summary" ]; then
     python3 -u ./labels_to_fly.py summary --labels-dir "$LABELS_DIR" --flies "$(IFS=,; echo "${FLIES[*]}")"
+    rc=$?
 else
     FLY=${FLIES[$SLURM_ARRAY_TASK_ID]}
     EXTRA=""
     [[ " $FLIP_Z " == *" $FLY "* ]] && EXTRA="$EXTRA --flip-z"
     [ "$RUN_LINKA" == "1" ] && EXTRA="$EXTRA --run-linka"
     [ "$RUN_F2A" == "1" ] && EXTRA="$EXTRA --run-f2a"
-    python3 -u ./labels_to_fly.py fly --labels-dir "$LABELS_DIR" --template "$TEMPLATE" --fly "$FLY" $EXTRA
+    if [ -n "${NOTES[$FLY]}" ]; then
+        python3 -u ./labels_to_fly.py fly --labels-dir "$LABELS_DIR" --template "$TEMPLATE" --fly "$FLY" $EXTRA --note "${NOTES[$FLY]}"
+    else
+        python3 -u ./labels_to_fly.py fly --labels-dir "$LABELS_DIR" --template "$TEMPLATE" --fly "$FLY" $EXTRA
+    fi
+    rc=$?
 fi
 date
+exit $rc        # the python exit status, so a failed fly shows as FAILED in sacct (the final date used to make every task COMPLETED)
