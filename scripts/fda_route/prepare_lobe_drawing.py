@@ -116,6 +116,17 @@ green = lm.sliceWidget("Green")
 slice_node = green.mrmlSliceNode()
 slice_node.SetUseLabelOutline(True)
 slicer.util.setSliceViewerLayers(background=native, label=reference, labelOpacity=0.0, fit=True)
+NATIVE_SPACING = native.GetSpacing()
+
+
+def one_plane_brush(*_):
+    """Paint and Erase change every plane inside one slice spacing of the view. Left to Slicer, the spacing follows the background
+    (2 um backgrounds -> 2 planes per stroke). Fixed here at 1 um, the drawing grid's plane spacing, on every background."""
+    slice_node.SetSliceSpacingModeToPrescribed()
+    slice_node.SetPrescribedSliceSpacing(NATIVE_SPACING[0], NATIVE_SPACING[1], 1.0)
+
+
+one_plane_brush()
 
 slicer.util.selectModule("SegmentEditor")
 editor = slicer.modules.segmenteditor.widgetRepresentation().self().editor
@@ -164,9 +175,14 @@ def lobe():
 
 def plane_text(*_):
     z = slice_node.GetSliceOffset()
-    regions = PLAN["start_planes"][lobe()].get(str(int(round(z)))) if abs(z - round(z)) < 1e-3 else None
+    on_plane = abs(z - round(z)) < 1e-3
+    regions = PLAN["start_planes"][lobe()].get(str(int(round(z)))) if on_plane else None
     text = "z = %.1f um. " % z
     text += ("Start plane; p02 gave: " + ", ".join(regions) + ".") if regions else "Not a start plane for this lobe."
+    if not on_plane:
+        text += " WARNING: between two planes; press Next or Previous plane before drawing."
+    if slice_node.GetSliceSpacingMode() != slicer.vtkMRMLSliceNode.PrescribedSliceSpacingMode or abs(slice_node.GetPrescribedSliceSpacing()[2] - 1.0) > 1e-6:
+        text += " WARNING: slice spacing is not 1 um; the brush may paint more than one plane. Change the background once to reset it."
     plane_label.text = text
 
 
@@ -200,6 +216,7 @@ def go_lobe(*_):
 
 def set_background(*_):
     slicer.util.setSliceViewerLayers(background=BACKGROUNDS[bg_combo.currentText], fit=False)
+    one_plane_brush()
 
 
 def set_reference(on):
