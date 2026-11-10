@@ -1,6 +1,6 @@
-"""Piecewise route p01, part 2: blend s07 and the two lobe maps; images, Jacobian, checks.
+"""Piecewise routes p01 / p02, part 2: blend s07 and the two lobe maps; images, Jacobian, checks.
 
-    python synthmorph_piecewise_blend.py --config config_synthmorph.json
+    python synthmorph_piecewise_blend.py --config config_synthmorph.json [--run p01|p02]
 
 Maps (FDA 2 um grid -> meanbrain um): phi_s07 = H_B(p + u_s07(p)), phi_lobe = H_lobe(p + u_lobe(p)) inside the lobe's crop.
 Central tissue C: FDA mask minus both lobe masks, opened 6 um, largest component. D = distance from C (um).
@@ -100,10 +100,11 @@ def invert(phi, targets, p0, iters=25):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--run", default="p01", help="piecewise run folder: p01 (SynthMorph lobes) or p02 (ANTs SyN lobes)")
     a = ap.parse_args()
     cfg, absp = config(a.config)
     root = absp("synthmorph_outdir")
-    out = os.path.join(root, "p01")
+    out = os.path.join(root, a.run)
     o = lambda n: os.path.join(out, n)  # noqa: E731
     fda = F.fda_2um(cfg)
     shape = fda.shape
@@ -114,7 +115,7 @@ def main():
     jmask = ants.image_read(F.bridge(cfg, "jrc2018f_brainmask_2um.nii.gz")).numpy() > 0
     ids = F.label_ids(cfg)
     fmask = F.fda_mask(cfg).numpy() > 0
-    lobes = {s: ants.image_read(o(f"lobe_mask_{s}.nii.gz")).numpy() > 0 for s in "LR"}
+    lobes = {s: ants.image_read(os.path.join(root, "p01", f"lobe_mask_{s}.nii.gz")).numpy() > 0 for s in "LR"}
     HB = C.read_h(os.path.join(root, "s07", "affine_stage.mat"))
     det_b = float(np.linalg.det(HB[:3, :3]))
     idx = np.moveaxis(np.indices(shape).astype(np.float32), 0, -1)
@@ -139,15 +140,25 @@ def main():
         cs = tuple(s.stop - s.start for s in sel)
         assert tuple(np.argsort(cs)) == (2, 1, 0), cs
         H = C.read_h(os.path.join(d, "affine_stage.mat"))
-        _, u = warp_in_array_axes(os.path.join(d, "bifrost", "transform.h5"), cs)
-        cidx = np.moveaxis(np.indices(cs).astype(np.float32), 0, -1)
-        # point-map check against bifrost's own warped crop
-        ma = ants.image_read(os.path.join(d, "moving_affine_in_fda.nii.gz")).numpy()
-        ma = (ma - ma.min()) / (ma.max() - ma.min())
-        mine = ndi.map_coordinates(ma, np.moveaxis(cidx + u, -1, 0), order=1, mode="nearest")
-        reg = ants.image_read(os.path.join(d, "bifrost", "registered.nii")).numpy()
+        syn_warp = os.path.join(d, "syn_1Warp.nii.gz")
+        if os.path.exists(syn_warp):                 # lobe map from ANTs SyN (p02), evaluated as coordinate images
+            fc = ants.image_read(os.path.join(d, "fixed_crop.nii.gz"))
+            phi_l, _ = CF.warp_coords(fc, raw, [syn_warp, os.path.join(d, "affine_stage.mat")])
+            mv = ants.image_read(os.path.join(root, "s01", "moving_prepared.nii.gz")).numpy()
+            mine = ndi.map_coordinates(mv, np.moveaxis(phi_l / GRID_UM, -1, 0), order=1, mode="constant")
+            reg = ants.image_read(os.path.join(d, "syn_warped.nii.gz")).numpy()
+            J_lobe = ants.create_jacobian_determinant_image(fc, syn_warp).numpy()
+        else:                                        # lobe map from bifrost SynthMorph (p01)
+            _, u = warp_in_array_axes(os.path.join(d, "bifrost", "transform.h5"), cs)
+            cidx = np.moveaxis(np.indices(cs).astype(np.float32), 0, -1)
+            ma = ants.image_read(os.path.join(d, "moving_affine_in_fda.nii.gz")).numpy()
+            ma = (ma - ma.min()) / (ma.max() - ma.min())
+            mine = ndi.map_coordinates(ma, np.moveaxis(cidx + u, -1, 0), order=1, mode="nearest")
+            reg = ants.image_read(os.path.join(d, "bifrost", "registered.nii")).numpy()
+            J_lobe = jac_det(u)
+            phi_l = apply_h(H, cidx + u + lo.astype(np.float32))
+        # point-map check against the registration's own warped crop
         check_r = float(np.corrcoef(mine[fmask[sel]], reg[fmask[sel]])[0, 1])
-        phi_l = apply_h(H, cidx + u + lo.astype(np.float32))
         Dc, fc = D[sel], fmask[sel]
         side_sel = (np.arange(shape[0])[sel[0]] * GRID_UM > 313.0) == (side == "L")
         side_c = np.broadcast_to(side_sel[:, None, None], cs)
@@ -164,7 +175,7 @@ def main():
         w = 0.5 * (1 - np.cos(np.pi * np.clip(Dc / ramp, 0, 1))) * side_c
         W[sel] = w.astype(np.float32)
         phi[sel] = (1 - w[..., None]) * phi07[sel] + w[..., None] * phi_l
-        Jwarp[sel] = np.where(side_c, jac_det(u), np.nan)
+        Jwarp[sel] = np.where(side_c, J_lobe, np.nan)
         # FDA-mask voxels on a crop face that is not a grid face, with w > 0: w jumps to 0 just outside
         faces = np.zeros(cs, bool)
         for ax in range(3):
@@ -218,10 +229,10 @@ def main():
     regs = {"ramp_L": (W > 0) & (W < 1) & fmask & side_x, "ramp_R": (W > 0) & (W < 1) & fmask & ~side_x,
             "lobe_core_L": (W == 1) & fmask & side_x, "lobe_core_R": (W == 1) & fmask & ~side_x,
             "w0_fda_mask": z0 & fmask, **fm}
-    rows = stats(Jp, regs, "p01") + stats(J7, regs, "s07")
+    rows = stats(Jp, regs, a.run) + stats(J7, regs, "s07")
     lobe_regs = {k: regs[k] for k in ("ramp_L", "ramp_R", "lobe_core_L", "lobe_core_R")}
-    rows += stats(Jp * det_b, lobe_regs, "p01 full map, not normalised")
-    rows += stats(Jwarp, lobe_regs, "p01 lobe warp only")
+    rows += stats(Jp * det_b, lobe_regs, f"{a.run} full map, not normalised")
+    rows += stats(Jwarp, lobe_regs, f"{a.run} lobe warp only")
     summary["ramp_share_of_lobe_mask_pct"] = {s: round(float(((W > 0) & (W < 1))[lobes[s]].mean() * 100), 1) for s in "LR"}
     summary["core_share_of_lobe_mask_pct"] = {s: round(float((W == 1)[lobes[s]].mean() * 100), 1) for s in "LR"}
     # ---- L vs R lobe affine, mirrored: L point -> mirror across FDA x = 313 -> H_R -> mirror across meanbrain x = 334
@@ -243,7 +254,7 @@ def main():
     summary["li_cut"] = {}
     for side in "LR":
         pts = np.argwhere(lobes[side])
-        for nm, field in (("p01", phi), ("s07", phi07)):
+        for nm, field in ((a.run, phi), ("s07", phi07)):
             m = field[tuple(pts.T)]
             inside = np.all((m >= 0) & (m <= hi_m), axis=1)
             v = np.zeros(len(pts), bool)
@@ -263,7 +274,7 @@ def main():
                           "residual_um_max": round(float(r.max()), 2), "pct_residual_gt_0p5um": round(float((r > 0.5).mean() * 100), 3)}
 
     # ---- offsets vs JRC2018F
-    offs = [{"run": "p01", **row} for row in F.region_offsets(cfg, jrc.numpy(), vj_dn, 1.0, 0.5, mode="grad")]
+    offs = [{"run": a.run, **row} for row in F.region_offsets(cfg, jrc.numpy(), vj_dn, 1.0, 0.5, mode="grad")]
     with open(o("offsets_vs_jrc.csv"), "w", newline="") as f:
         w_ = csv.DictWriter(f, fieldnames=list(offs[0]))
         w_.writeheader()

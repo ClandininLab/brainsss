@@ -34,21 +34,29 @@ SHORT = {"MB_PED_L": "PED", "MB_PED_R": "PED", "LO_L": "LO", "LP_L": "LP", "MED_
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--rows", default="r18,s07,p01", help="meanbrain rows under the FDA row")
+    ap.add_argument("--name", default="share_FDA_space_comparison", help="output file name, no extension")
+    ap.add_argument("--masked-labels", action="store_true", help="outlines from jrc_labels_in_fda_space_1um_lobemask; planes and crops unchanged")
     a = ap.parse_args()
     cfg, absp = config(a.config)
     root = absp("synthmorph_outdir")
     d = absp("landmarks_outdir")
     ids = F.label_ids(cfg)
-    lab = Labels(os.path.join(absp("bifrost_fwd_check"), "jrc_labels_in_fda_space_1um.nii.gz"), ids)
+    lab_pos = Labels(os.path.join(absp("bifrost_fwd_check"), "jrc_labels_in_fda_space_1um.nii.gz"), ids)   # planes and crops
+    lab = (Labels(os.path.join(absp("bifrost_fwd_check"), "jrc_labels_in_fda_space_1um_lobemask.nii.gz"), ids)
+           if a.masked_labels else lab_pos)                                                                 # outlines
     rd = lambda p: ants.image_read(p).numpy()  # noqa: E731
-    rows = [("FDA (reference)", F.fda_2um(cfg).numpy()),
-            ("r18: affine + SyN", rd(os.path.join(cfg["outdir"], cfg["fda_route_run"], "meanbrain_depthnorm_in_fda.nii.gz"))),
-            ("s07: CLAHE affine +\nSynthMorph", rd(os.path.join(root, "s07", "meanbrain_depthnorm_in_fda.nii.gz"))),
-            ("p01: s07 central +\nper-lobe affine +\nSynthMorph", rd(os.path.join(root, "p01", "meanbrain_depthnorm_in_fda.nii.gz")))]
+    row_names = {"r18": "r18: affine + SyN", "s07": "s07: CLAHE affine +\nSynthMorph",
+                 "p01": "p01: s07 central +\nper-lobe affine +\nSynthMorph", "p02": "p02: s07 central +\nper-lobe affine +\nANTs SyN"}
+    rows = [("FDA (reference)", F.fda_2um(cfg).numpy())]
+    for k in a.rows.split(","):
+        p = (os.path.join(cfg["outdir"], cfg["fda_route_run"], "meanbrain_depthnorm_in_fda.nii.gz") if k == "r18"
+             else os.path.join(root, k, "meanbrain_depthnorm_in_fda.nii.gz"))
+        rows.append((row_names[k], rd(p)))
     auto = {r["name"]: r for r in csv.DictReader(open(os.path.join(d, "fda_landmarks_auto.csv")))}
     z_a = np.mean([float(auto[n]["fda_z"]) for n in ("FB_dot_L", "FB_dot_R")])
-    z_b = np.mean([lab.centroid(n)[2] for n in ("EB", "FB")])
-    y_c = np.mean([lab.centroid(n)[1] for n in ("LO_L", "LP_L")])
+    z_b = np.mean([lab_pos.centroid(n)[2] for n in ("EB", "FB")])
+    y_c = np.mean([lab_pos.centroid(n)[1] for n in ("LO_L", "LP_L")])
     kz = lambda z: int(round((z - lab.lo[2]) / lab.sp[2]))  # noqa: E731
     ky = lambda y: int(round((y - lab.lo[1]) / lab.sp[1]))  # noqa: E731
     xs, ys, zs = (lab.lo[i] + np.arange(lab.L.shape[i]) * lab.sp[i] for i in range(3))
@@ -62,11 +70,12 @@ def main():
                 max(v[j.min()] - pad, 0.0), min(v[j.max()] + pad, vmax))
 
     sl_a, sl_b, sl_c = lab.L[:, :, kz(z_a)], lab.L[:, :, kz(z_b)], lab.L[:, ky(y_c), :]
-    crops = [{"key": "A", "kind": "coronal", "pos": z_a, "sl": sl_a, "v": ys, "box": box(sl_a, xs, ys, ANNOTATE["A"], 16.0),
+    pos_a, pos_b, pos_c = lab_pos.L[:, :, kz(z_a)], lab_pos.L[:, :, kz(z_b)], lab_pos.L[:, ky(y_c), :]
+    crops = [{"key": "A", "kind": "coronal", "pos": z_a, "sl": sl_a, "v": ys, "box": box(pos_a, xs, ys, ANNOTATE["A"], 16.0),
               "title": f"A. Coronal, MB peduncle\nFDA z = {z_a:.0f} um; dorsal up, fly's left on the left"},
-             {"key": "B", "kind": "coronal", "pos": z_b, "sl": sl_b, "v": ys, "box": box(sl_b, xs, ys, ANNOTATE["B"], 44.0),
+             {"key": "B", "kind": "coronal", "pos": z_b, "sl": sl_b, "v": ys, "box": box(pos_b, xs, ys, ANNOTATE["B"], 44.0),
               "title": f"B. Coronal, EB / FB\nFDA z = {z_b:.0f} um; dorsal up, fly's left on the left"},
-             {"key": "C", "kind": "horizontal", "pos": y_c, "sl": sl_c, "v": zs, "box": box(sl_c, xs, zs, ANNOTATE["C"], 12.0),
+             {"key": "C", "kind": "horizontal", "pos": y_c, "sl": sl_c, "v": zs, "box": box(pos_c, xs, zs, ANNOTATE["C"], 12.0),
               "title": f"C. Horizontal, left optic lobe\nFDA y = {y_c:.0f} um; anterior up, fly's left on the left"}]
 
     def plane(img, c):
@@ -130,13 +139,17 @@ def main():
             if c_i == 0:
                 ax.text(-0.03, 0.5, name, color="white", fontsize=13, transform=ax.transAxes, ha="right", va="center")
     fig.suptitle("YS300YS500 meanbrain warped into published FDA space", color="white", fontsize=15, y=1 - 0.28 / fig_h)
-    fig.text(0.5, (0.14 + CAPTION_IN) / fig_h, "Yellow: JRC2018F neuropil outlines in FDA space (bifrost_verify labels, made without the lobe mask). "
+    source = ("published bridge with the lobe mask" if a.masked_labels else "bifrost_verify labels, made without the lobe mask")
+    fig.text(0.5, (0.14 + CAPTION_IN) / fig_h, f"Yellow: JRC2018F neuropil outlines in FDA space ({source}). "
              "Meanbrain rows share one display scale per column; FDA has its own.", color="white", fontsize=10.5, ha="center")
-    fig.text(0.5, 0.38 / fig_h, "PED and FB are dark in the new line (contrast-inverted) and bright in the FDA. "
-             "s07 and p01 place the outlines on the dark structures; r18 misses them.", color="white", fontsize=10.5, ha="center")
-    fig.text(0.5, 0.14 / fig_h, "Column C outlines are less certain: at optic-lobe landmarks, two ways of placing JRC landmarks in FDA space "
-             "differ by ~17 µm (median), vs ~4 µm in the central brain.", color="white", fontsize=10.5, ha="center")
-    png = os.path.join(root, "figures", "share_FDA_space_comparison.png")
+    first = "PED and FB are dark in the new line (contrast-inverted) and bright in the FDA."
+    if a.rows == "r18,s07,p01":      # this sentence was written for these rows
+        first += " s07 and p01 place the outlines on the dark structures; r18 misses them."
+    fig.text(0.5, 0.38 / fig_h, first, color="white", fontsize=10.5, ha="center")
+    if not a.masked_labels:          # describes the labels made without the lobe mask
+        fig.text(0.5, 0.14 / fig_h, "Column C outlines are less certain: at optic-lobe landmarks, two ways of placing JRC landmarks in FDA space "
+                 "differ by ~17 µm (median), vs ~4 µm in the central brain.", color="white", fontsize=10.5, ha="center")
+    png = os.path.join(root, "figures", f"{a.name}.png")
     fig.savefig(png, dpi=170, facecolor="black")
     plt.close(fig)
     for c in crops:
