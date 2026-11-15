@@ -86,15 +86,18 @@ def score(fixed_np, warped_np, spacing):
     return float(np.corrcoef(a[m], b[m])[0, 1])
 
 
-def register_affine(fixed, moving, seed):
+def register_affine(fixed, moving, seed, type_of_transform="Affine", initial_transform="Identity"):
     """s41_02:77-86 'default': ants.registration(Affine, initial_transform='Identity'), ANTsPy defaults otherwise.
     PORT: seeded through ants.config._random_seed (ANTsPy 0.6.3 swallows random_seed=; see
-    scripts/jrc_bridge/common.py register); bit-reproducible only with ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1."""
+    scripts/jrc_bridge/common.py register); bit-reproducible only with ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=1.
+    Step 2b (not David's): type_of_transform='Rigid' and an initial-transform file (a fixed func0-side shear); ANTsPy
+    collapses the initial transform and the fitted one into the single output affine (-z 1)."""
     import ants
     old = ants.config._random_seed
     ants.config._random_seed = int(seed)
     try:
-        r = ants.registration(fixed, moving, type_of_transform="Affine", initial_transform="Identity", verbose=False)
+        r = ants.registration(fixed, moving, type_of_transform=type_of_transform, initial_transform=initial_transform,
+                              verbose=False)
     finally:
         ants.config._random_seed = old
     M = F.read_affine(r["fwdtransforms"][0])
