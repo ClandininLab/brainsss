@@ -13,7 +13,8 @@ f2a0 in place of the metadata substitute.
      convergence check (not a kept candidate).
   3. f2a0_affine.mat: anat0 physical (origin 0, LSP) -> func0 physical (origin 0, LSP), the same convention as
      step1/a0a1_rigid.mat. Read-back test and ANTs apply test against the registration's own output.
-  4. func0 consistency (s42_15 :641-681): chain func0 -> anat0 (this f2a0) -> anat1 (step1 rigid) vs direct
+  4. func0 consistency (s42_15 :641-681): chain func0 -> anat0 (this f2a0) -> anat1 (step1 rigid; shear with
+     --a0a1 shear) vs direct
      func0-in-anat1 placement; plus func0 directly in anat0 (should be ~0 now).
   5. One figure: 3 func0 planes, anat0 (magenta, blurred to func0 resolution) + func0 (green), metadata vs fitted.
 
@@ -122,6 +123,8 @@ def main():
     ap.add_argument("--master-csv", required=True, type=Path)
     ap.add_argument("--fly", default=None)
     ap.add_argument("--out", default=None, type=Path, help="default: <fly-dir>/step2")
+    ap.add_argument("--a0a1", choices=("rigid", "shear"), default="rigid",
+                    help="step-1 a0a1 hop used in the func0 consistency check (step1/fit.json hops[...]); default rigid")
     a = ap.parse_args()
     fly = a.fly or a.fly_dir.name
     out = a.out or (a.fly_dir / "step2")
@@ -226,18 +229,20 @@ def main():
 
     # ---- 4. func0 consistency (s42_15 5e) with this f2a0
     f2a = H.f2a_from_mat(M, Dm)
-    A_r, b_r = (np.asarray(step1["hops"]["rigid"]["A"]), np.asarray(step1["hops"]["rigid"]["b_um"]))
-    func = dict(chain_rigid=F.func0_check(f1, spf, f2a, A_r, b_r, a1, sp1),
-                direct_in_anat0=F.func0_check(f1, spf, f2a, np.eye(3), np.zeros(3), a0, sp0))
-    func["chain_rigid"]["passed"] = bool(np.all(np.abs(func["chain_rigid"]["residual_um"]) <= F.TOL_FUNC))
+    ch = "chain_" + a.a0a1
+    A_r, b_r = (np.asarray(step1["hops"][a.a0a1]["A"]), np.asarray(step1["hops"][a.a0a1]["b_um"]))
+    func = {ch: F.func0_check(f1, spf, f2a, A_r, b_r, a1, sp1),
+            "direct_in_anat0": F.func0_check(f1, spf, f2a, np.eye(3), np.zeros(3), a0, sp0)}
+    func[ch]["passed"] = bool(np.all(np.abs(func[ch]["residual_um"]) <= F.TOL_FUNC))
     for k_, f_ in func.items():
         log("  func0 {}: residual {} um (NCC {:.3f} -> {:.3f}){}; valid grid {}/{}".format(
             k_, np.round(f_["residual_um"], 2).tolist(), f_["ncc_at_chain"], f_["ncc"],
             " ON GRID BORDER" if f_["on_grid_border"] else "", f_["n_valid_grid"], f_["n_grid"]))
-    prev = step1_val["func0"]["rigid"]["residual_um"]
+    prev = step1_val["func0"].get(a.a0a1, {}).get("residual_um")      # step 1 checks only its kept hop
     log("  func0 chain with the metadata f2a0 (step 1) was {} um -> now {} um: {}".format(
-        np.round(prev, 2).tolist(), np.round(func["chain_rigid"]["residual_um"], 2).tolist(),
-        "PASS (all |.| <= 3 um)" if func["chain_rigid"]["passed"] else "FLAG (> 3 um)"))
+        np.round(prev, 2).tolist() if prev is not None else "n/a (step 1 did not check the {} hop)".format(a.a0a1),
+        np.round(func[ch]["residual_um"], 2).tolist(),
+        "PASS (all |.| <= 3 um)" if func[ch]["passed"] else "FLAG (> 3 um)"))
 
     # ---- 5. figure (metadata vs fitted)
     a0b = F.blur(a0, sp0, s_um=np.sqrt(np.square(F.FUNC_BLUR_UM) + F.BLUR_UM ** 2))
@@ -256,7 +261,7 @@ def main():
                  convention=convention, func0=func, func0_step1_metadata_f2a0_residual_um=prev, figure_func0_planes=ks,
                  mat=dict(file=mat.name, maps="anat0 physical (origin 0, LSP, um) -> func0 physical (origin 0, LSP, um)",
                           use="ants.apply_transforms(fixed=anat0, moving=func0, [f2a0_affine.mat]); chain: "
-                              "apply_transforms(fixed=anat1, moving=func0, [a0a1_rigid.mat, f2a0_affine.mat])"),
+                              "apply_transforms(fixed=anat1, moving=func0, [a0a1_{}.mat, f2a0_affine.mat])".format(a.a0a1)),
                  port_notes=dict(
                      candidates="'default' only (s41_02 'refined' needs the sv4_03 2 um fit, not available)",
                      seeds="ANTs seeded via ants.config._random_seed, 1 ITK thread; kept = best corr over NCC-start "

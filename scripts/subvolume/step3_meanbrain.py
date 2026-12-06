@@ -9,7 +9,8 @@ step3_meanbrain.py -- STEP 3: last hop (link A, anat1 -> meanbrain) and the full
   3. Link A exactly as labels_to_fly.py (its own functions are called: run_linka = check_david_a2a.py's Affine then SyN at
      2 um iso, header-stripped frames, fixed = meanbrain, moving = clean anat via clean_anat.py's rule). anat1 spacing
      from master_2P.csv, origin 0, no flip (if the orientation check agrees).
-  4. Chain in one resampling: func0 -(f2a0_affine.mat, step 2)-> anat0 -(a0a1_rigid.mat, step 1)-> anat1 (David frame:
+  4. Chain in one resampling: func0 -(f2a0_affine.mat, step 2)-> anat0 -(a0a1_rigid.mat, step 1; a0a1_shear.mat with
+     --a0a1 shear)-> anat1 (David frame:
      LSP direction, origin 0) -(C: frame change to link A's identity-direction frame)-> anat1 -(link A)-> meanbrain.
      Labels pulled into the func0 grid (nearest neighbour; times the anat1 brain mask, labels_to_fly's rule); func0 mean
      pushed into the meanbrain grid (linear).
@@ -132,6 +133,8 @@ def main():
     ap.add_argument("--fly", default=None)
     ap.add_argument("--out", default=None, type=Path, help="default: <fly-dir>/step3")
     ap.add_argument("--reuse-linka", action="store_true", help="use the link A transforms already in <out>/linkA_transforms")
+    ap.add_argument("--a0a1", choices=("rigid", "shear"), default="rigid",
+                    help="step-1 a0a1 hop in the chain: step1/a0a1_<rigid|shear>.mat; default rigid")
     a = ap.parse_args()
     fly = a.fly or a.fly_dir.name
     out = a.out or (a.fly_dir / "step3")
@@ -151,7 +154,8 @@ def main():
     labels = LF.load(str(lab_path))
     files = dict(template=str(a.template), labels=str(lab_path), lut=str(a.labels_dir / LF.LUT),
                  ctbl=str(a.labels_dir / LF.CTBL), anat1_mean=str(a1_path), func0_mean=str(f1_path),
-                 f2a0=str(a.fly_dir / "step2" / "f2a0_affine.mat"), a0a1=str(a.fly_dir / "step1" / "a0a1_rigid.mat"))
+                 f2a0=str(a.fly_dir / "step2" / "f2a0_affine.mat"),
+                 a0a1=str(a.fly_dir / "step1" / "a0a1_{}.mat".format(a.a0a1)))
     md5s = {k: LF.md5(v) for k, v in files.items()}
     log("{}: meanbrain {} {} um; labels {} at 1 um; anat1 {} at {} um (master_2P); func0 {} at {} um".format(
         fly, tmpl.shape, np.round(sp_t, 5).tolist(), labels.shape, a1.shape, np.round(sp1, 5).tolist(), f1.shape,
@@ -209,7 +213,7 @@ def main():
     F.write_affine(C, c_path)
     for k in ("f2a0", "a0a1"):
         shutil.copyfile(files[k], str(tdir / Path(files[k]).name))
-    f2a0, a0a1 = str(tdir / "f2a0_affine.mat"), str(tdir / "a0a1_rigid.mat")
+    f2a0, a0a1 = str(tdir / "f2a0_affine.mat"), str(tdir / "a0a1_{}.mat".format(a.a0a1))
     # ANTs maps a fixed-space point through the list FIRST-listed first (tested on a synthetic scale + shift; matches
     # labels_to_fly's link A lists and the step-2 chain [a0a1_rigid.mat, f2a0_affine.mat] for anat1 -> func0)
     pull = dict(transformlist=[f2a0, a0a1, str(c_path), la["affine"], la["inverse_warp"]],

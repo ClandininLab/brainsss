@@ -12,6 +12,8 @@ Uses the step-3 transforms unchanged (step3/fit.json chain lists, link A in step
   2. Mirror test in meanbrain space (labels grid, 1 um): func0's footprint F (func0 domain pushed through the chain, NN),
      its mirror F' across the meanbrain midline, and the symmetric part F & F'. Label L/R counts in each.
   3. One figure: a meanbrain frontal plane with F, F' and the midline.
+
+Usage: step3b_asymmetry.py <fly-dir> <master_2P.csv> <labels-dir> [--a0a1 rigid|shear]   (default rigid; must match step 3)
 """
 import os
 import sys
@@ -58,12 +60,17 @@ def main():
     fly_dir = Path(sys.argv[1])
     master = Path(sys.argv[2])
     labels_dir = Path(sys.argv[3])
+    hop = sys.argv[sys.argv.index("--a0a1") + 1] if "--a0a1" in sys.argv else "rigid"   # step-1 a0a1 hop: rigid | shear
+    if hop not in ("rigid", "shear"):
+        raise SystemExit("--a0a1 must be rigid or shear, got {!r}".format(hop))
     fly = fly_dir.name
     s3 = fly_dir / "step3"
     out = fly_dir / "step3b"
     out.mkdir(exist_ok=True)
     log = S2.Log(out / "step3b.log")
     fit3 = json.load(open(str(s3 / "fit.json")))
+    if not fit3["files"]["a0a1"].endswith("a0a1_{}.mat".format(hop)):     # must match the step-3 chain
+        raise SystemExit("--a0a1 {} but step3 used {}".format(hop, fit3["files"]["a0a1"]))
     pull, push = fit3["chain"]["pull_func0_to_meanbrain"], fit3["chain"]["push_meanbrain_to_func0"]
     la = fit3["linkA"]["transforms"]
     Dm = F.direction()
@@ -169,8 +176,8 @@ def main():
     dmb = Xf - XM
     in_mb = Xf > -900
     f2a0 = H.f2a_from_mat(F.read_affine(str(s3 / "transforms" / "f2a0_affine.mat")), Dm)
-    A_r = np.asarray(json.load(open(str(fly_dir / "step1" / "fit.json")))["hops"]["rigid"]["A"])
-    b_r = np.asarray(json.load(open(str(fly_dir / "step1" / "fit.json")))["hops"]["rigid"]["b_um"])
+    A_r = np.asarray(json.load(open(str(fly_dir / "step1" / "fit.json")))["hops"][hop]["A"])
+    b_r = np.asarray(json.load(open(str(fly_dir / "step1" / "fit.json")))["hops"][hop]["b_um"])
     q = np.argwhere(np.ones(f1.shape, bool)) * spf
     # step-1 hop (s42_15 Ab_from / Problem.ncc): anat1 index-um u = A q0 + b for anat0 index-um q0 (as func0_check)
     U1 = f2a0(q) @ A_r.T + b_r
