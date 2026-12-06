@@ -26,6 +26,12 @@ both images with spacing in um, direction LSP, origin 0. Use with ants.apply_tra
 [a0a1_rigid.mat]) to bring anat0 into anat1. Checked against our own resampling on every run (ants_check).
 
 Usage: python scripts/subvolume/step1_rigid_fit.py --fly-dir subvolume_work/fly_047 --master-csv subvolume_work/master_2P.csv
+       python scripts/subvolume/step1_rigid_fit.py --layout brainsss --fly-dir subvolume_work/fly_009_new
+
+--layout brainsss: see step0_metadata_placement.py / bruker_meta.LAYOUTS (geometry from the XMLs). Without func0, the
+func0 check (5e) is skipped: validation.json func0 = "n/a" and flags.func0 = "n/a" (not counted in n_flags). The rng
+seed is the first number in the fly label (David's C.fly_num; fly_009_new -> 9); brainsss runs log it and record it
+in validation.json port_notes.
 """
 import os
 
@@ -118,11 +124,15 @@ def figure(fly, a1, a0, sp0, sp1, hops, labels, zs, path, suptitle):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fly-dir", required=True, type=Path)
-    ap.add_argument("--master-csv", required=True, type=Path)
+    ap.add_argument("--master-csv", default=None, type=Path, help="required for --layout david; unused for brainsss")
     ap.add_argument("--fly", default=None)
     ap.add_argument("--meta", default=None, type=Path, help="default: <fly-dir>/step0/meta.json")
     ap.add_argument("--out", default=None, type=Path, help="default: <fly-dir>/step1")
+    ap.add_argument("--layout", choices=sorted(BM.LAYOUTS), default="david", help="fly directory layout (default david)")
     a = ap.parse_args()
+    if a.layout == "david" and a.master_csv is None:
+        ap.error("--master-csv is required for --layout david")
+    BM.set_layout(a.layout)
     fly = a.fly or a.fly_dir.name
     out = a.out or (a.fly_dir / "step1")
     out.mkdir(parents=True, exist_ok=True)
@@ -137,7 +147,8 @@ def main():
     log("{}: protocol {}; metadata start x0 {:.3f} y0 {:.3f} z0 {:.3f} um (from step0/meta.json)".format(
         fly, meta["protocol"], *st))
     # ---- images (s42_15:727-761)
-    geo = {s: BM.master_geometry(a.master_csv, fly, s) for s in BM.SCANS}
+    geo = {s: BM.geometry(a.fly_dir, fly, s, a.master_csv) for s in BM.scans(a.fly_dir)}
+    has_f = "func0" in geo
     a0, _, _ = BM.load_mean(a.fly_dir, "anat0", geo["anat0"])
     a1, _, _ = BM.load_mean(a.fly_dir, "anat1", geo["anat1"])
     sp0, sp1 = np.asarray(geo["anat0"]["spacing"], float), np.asarray(geo["anat1"]["spacing"], float)
@@ -165,7 +176,11 @@ def main():
     tx_ = np.minimum((idx[:, 0] * F.FIT_TILES[0]) // sh0[0], F.FIT_TILES[0] - 1)
     ty_ = np.minimum((idx[:, 1] * F.FIT_TILES[1]) // sh0[1], F.FIT_TILES[1] - 1)
     parity = (tx_ + ty_) % 2
-    rng = np.random.default_rng(int(re.search(r"\d+", fly).group()))     # s42_15:757 (C.fly_num)
+    seed = int(re.search(r"\d+", fly).group())
+    rng = np.random.default_rng(seed)                                    # s42_15:757 (C.fly_num)
+    if BM.LAYOUT_NAME != "david":
+        log("  layout {}: geometry from the XMLs; rng seed {} (first number in the fly label '{}'); func0 {}".format(
+            BM.LAYOUT_NAME, seed, fly, "present" if has_f else "absent (n/a)"))
     pick = lambda pool, n: np.sort(rng.choice(pool, min(n, len(pool)), replace=False))
     allix = np.arange(len(Q))
     P = F.Problem(Fv, Q, L1, lo_um, sp1, c0)
@@ -301,18 +316,22 @@ def main():
         syn["syn0"].get("k_pct", np.nan), syn["syn10"].get("k_pct", np.nan), "ok" if calib_ok else "FAIL"))
     del a1r_cache
     # ---- 5e. func0 (s42_15:902-905). PORT: f2a0 = metadata (step 0 func0_in_anat0), see the docstring.
-    f1, _, _ = BM.load_mean(a.fly_dir, "func0", geo["func0"])
-    spf = np.asarray(geo["func0"]["spacing"], float)
-    off_f0 = np.array([meta["func0_in_anat0"][k] for k in ("x0", "y0", "z0")])
-    f2a = lambda qf: np.atleast_2d(qf) + off_f0
-    func = {}
-    for k_ in (kept, "start"):
-        func[k_] = F.func0_check(f1, spf, f2a, *Ab[k_], a1, sp1)
-    func["direct_in_anat0"] = F.func0_check(f1, spf, f2a, np.eye(3), np.zeros(3), a0, sp0)   # diagnostic: f2a0 alone
-    for k_, f_ in func.items():
-        log("  func0 {}: residual {} um (NCC {:.3f} -> {:.3f}){}; valid grid {}/{}".format(
-            k_, np.round(f_["residual_um"], 2).tolist(), f_["ncc_at_chain"], f_["ncc"],
-            " ON GRID BORDER" if f_["on_grid_border"] else "", f_["n_valid_grid"], f_["n_grid"]))
+    if has_f:
+        f1, _, _ = BM.load_mean(a.fly_dir, "func0", geo["func0"])
+        spf = np.asarray(geo["func0"]["spacing"], float)
+        off_f0 = np.array([meta["func0_in_anat0"][k] for k in ("x0", "y0", "z0")])
+        f2a = lambda qf: np.atleast_2d(qf) + off_f0
+        func = {}
+        for k_ in (kept, "start"):
+            func[k_] = F.func0_check(f1, spf, f2a, *Ab[k_], a1, sp1)
+        func["direct_in_anat0"] = F.func0_check(f1, spf, f2a, np.eye(3), np.zeros(3), a0, sp0)   # diagnostic: f2a0 alone
+        for k_, f_ in func.items():
+            log("  func0 {}: residual {} um (NCC {:.3f} -> {:.3f}){}; valid grid {}/{}".format(
+                k_, np.round(f_["residual_um"], 2).tolist(), f_["ncc_at_chain"], f_["ncc"],
+                " ON GRID BORDER" if f_["on_grid_border"] else "", f_["n_valid_grid"], f_["n_grid"]))
+    else:
+        func = BM.NA
+        log("  func0: n/a (no func0 scan)")
     # ---- 5a. metadata agreement, flags (s42_15:907-928; no rigid41, no raw)
     A_k, b_k = Ab[kept]
     cen_fit = A_k @ c0 + b_k
@@ -327,20 +346,25 @@ def main():
         depth_slope=bool(abs(dmap[kept]["tiles"].get("k_pct", np.nan)) > F.TOL_K),
         holdout=bool(not ho[kept]["centre_agree"]),
         calibration=bool(not calib_ok),
-        func0=bool(np.any(np.abs(func[kept]["residual_um"]) > F.TOL_FUNC)),
+        func0=bool(np.any(np.abs(func[kept]["residual_um"]) > F.TOL_FUNC)) if has_f else BM.NA,
         y_search_not_dominant=bool(meta["protocol"] == "A" and (yp["dominance"] < 0.05 or yp["on_border"])))
     val = dict(fly=fly, protocol=meta["protocol"], kept=kept, shear_folds=fold, shear_same_sign=same_sign,
                centre_fit_um=cen_fit.tolist(), centre_meta_um=cen_meta.tolist(), fit_minus_meta_um=dmeta.tolist(),
                decomposition=F.decompose(A_k), depth_maps=dmap, synthetic=syn, calibration_ok=calib_ok, raw=None,
-               holdout=ho, func0=func, flags=flags, n_flags=int(sum(flags.values())), seconds=time.time() - t0,
-               y_profile=yp, start_um=start.tolist(), metadata_start_um=st.tolist(),
+               holdout=ho, func0=func, flags=flags, n_flags=int(sum(v for v in flags.values() if v is True)),
+               seconds=time.time() - t0, y_profile=yp, start_um=start.tolist(), metadata_start_um=st.tolist(),
                port_notes=dict(
                    no_rigid41="4.1 a0a1 / placement not available: no '4.1 rigid' variant, no fit - 4.1 rigid",
                    mat_anat0_origin="anat0 at origin 0 (own native frame, LSP), not the 4.1 placement origin",
                    func0_f2a0="metadata func0 -> anat0 translation {} um (step 0), not the 4.1 f2a0 affine; "
-                              "'direct_in_anat0' = residual of that translation alone".format(np.round(off_f0, 3).tolist()),
+                              "'direct_in_anat0' = residual of that translation alone".format(np.round(off_f0, 3).tolist())
+                   if has_f else "n/a: no func0 scan (5e skipped, flags.func0 n/a)",
                    raw_means="5d skipped (raw pre-moco means not copied)",
                    nan_warnings=nan_warn))
+    if BM.LAYOUT_NAME != "david":
+        val["port_notes"].update(
+            layout="{}: shape / spacing from the XMLs, no master_2P.csv".format(BM.LAYOUT_NAME),
+            rng_seed="{} (first number in the fly label '{}', David's C.fly_num rule)".format(seed, fly))
     F_ = dict(fits=fits, convention=conv, start=start.tolist(), lo_index=lo.tolist(), crop_shape=crop.shape,
               mask_voxels=int(len(Q)), y_profile=yp, kept=kept,
               hops={k_: dict(A=Ab[k_][0].tolist(), b_um=Ab[k_][1].tolist()) for k_ in ("start", "rigid", "shear")},
@@ -352,7 +376,7 @@ def main():
                                      np.round(F.decompose(A_k)["euler_deg"], 2).tolist(),
                                      dmap[kept]["tiles"].get("a_um", np.nan), dmap[kept]["tiles"].get("k_pct", np.nan),
                                      dmap[kept]["tiles"].get("ty_um_per100", np.nan),
-                                     [k_ for k_, v in flags.items() if v], time.time() - t0))
+                                     [k_ for k_, v in flags.items() if v is True], time.time() - t0))
     # ---- figure: same planes as step 0 (step0/checks.json overlay_anat1_planes)
     ck = a.fly_dir / "step0" / "checks.json"
     zs = json.load(open(str(ck)))["overlay_anat1_planes"] if ck.exists() else \

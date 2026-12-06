@@ -21,6 +21,11 @@ inferior, 2: posterior->anterior). Spacing from master_2P.csv; the NIfTI headers
 Usage (local; paths are arguments, no dataset root in the code):
   python scripts/subvolume/step0_metadata_placement.py --fly-dir subvolume_work/fly_047 \
       --master-csv subvolume_work/master_2P.csv [--fly fly_047] [--out subvolume_work/fly_047/step0]
+  python scripts/subvolume/step0_metadata_placement.py --layout brainsss --fly-dir subvolume_work/fly_009_new
+
+--layout brainsss (bruker_meta.LAYOUTS): a brainsss-built fly (anat_0 / anat_1 [/ func_0], anatomy.xml, *_moc_mean.nii);
+geometry from each scan's XML instead of master_2P.csv / scan.json; checks.json gets 'notes' on what that changes.
+Without func0 (either layout) the func0 results are "n/a": listed in summary.not_applicable, never counted as failed.
 """
 import argparse
 import json
@@ -45,7 +50,7 @@ def log(msg):
 # ----------------------------------------------------------------------------------------------- 1 + 2
 def write_geometry_jsons(fly_dir):
     out = {}
-    for s in BM.SCANS:
+    for s in BM.scans(fly_dir):
         t0 = time.time()
         g = BM.bruker_geometry(BM.xml_path(fly_dir, s))
         BM.dump_json(g, BM.geometry_json_path(fly_dir, s))
@@ -56,9 +61,11 @@ def write_geometry_jsons(fly_dir):
 
 def geometry_checks(fly_dir, fly, master_csv, bg):
     """Shape / voxel size: master_2P.csv vs XML (bruker_geometry) vs scan.json vs .nii.gz header."""
+    if BM.LAYOUT["geometry"] == "xml":
+        return geometry_checks_xml(fly_dir, bg)
     import nibabel as nib
     rows = {}
-    for s in BM.SCANS:
+    for s in bg:
         geo = BM.master_geometry(master_csv, fly, s)
         sj = json.load(open(str(Path(fly_dir) / s / "imaging" / "scan.json")))
         p = BM.mean_path(fly_dir, s)
@@ -85,6 +92,31 @@ def geometry_checks(fly_dir, fly, master_csv, bg):
                        nii_zooms_eq_master=bool(np.allclose(hdr_zooms, geo["spacing"], atol=1e-6)),
                        laser=dict(spectra_physics_mW=geo["spectra_physics"], fidelity_mW=geo["fidelity"],
                                   spectra_physics_nm=geo["wavelength_sp"]),
+                       checks=c)
+    return rows
+
+
+def geometry_checks_xml(fly_dir, bg):
+    """brainsss layout (no master_2P.csv, no scan.json): the XML geometry (bruker_meta.geometry_from_xml) against the
+    moco mean's shape, and the XML's micronsPerPixel ZAxis against its piezo step. Header zooms recorded, not checked."""
+    import nibabel as nib
+    rows = {}
+    for s in bg:
+        geo = BM.geometry_from_xml(fly_dir, s)
+        p = BM.mean_path(fly_dir, s)
+        if p is None:
+            raise FileNotFoundError("{}: no {}.nii(.gz)".format(fly_dir, BM.LAYOUT["means"][s]))
+        img = nib.load(str(p))
+        mpp = bg[s]["microns_per_pixel"]
+        hdr_shape = tuple(int(v) for v in img.shape[:3])
+        hdr_zooms = tuple(float(v) for v in img.header.get_zooms()[:3])
+        c = dict(nii_shape_eq_xml=hdr_shape == tuple(geo["shape"]),
+                 xml_z_um_eq_piezo_step=bool(abs(mpp["ZAxis"] - geo["spacing"][2]) < 1e-6))
+        rows[s] = dict(xml_shape=geo["shape"], xml_spacing=geo["spacing"],
+                       xml_microns_per_pixel=(mpp["XAxis"], mpp["YAxis"], mpp["ZAxis"]), nii_path=str(p),
+                       nii_shape=hdr_shape, nii_dtype=str(img.get_data_dtype()), nii_zooms=hdr_zooms,
+                       nii_affine_is_identity=bool(np.allclose(img.affine, np.eye(4))),
+                       nii_zooms_eq_xml=bool(np.allclose(hdr_zooms, geo["spacing"], atol=1e-6)),
                        checks=c)
     return rows
 
@@ -166,10 +198,14 @@ def figure(a1, placed, foot, sp1, start, sub_shape, sp_sub, fly, path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fly-dir", required=True, type=Path)
-    ap.add_argument("--master-csv", required=True, type=Path)
+    ap.add_argument("--master-csv", default=None, type=Path, help="required for --layout david; unused for brainsss")
     ap.add_argument("--fly", default=None, help="Fly ID in master_2P.csv (default: name of --fly-dir)")
     ap.add_argument("--out", default=None, type=Path, help="default: <fly-dir>/step0")
+    ap.add_argument("--layout", choices=sorted(BM.LAYOUTS), default="david", help="fly directory layout (default david)")
     a = ap.parse_args()
+    if a.layout == "david" and a.master_csv is None:
+        ap.error("--master-csv is required for --layout david")
+    BM.set_layout(a.layout)
     fly = a.fly or a.fly_dir.name
     out = a.out or (a.fly_dir / "step0")
     out.mkdir(parents=True, exist_ok=True)
@@ -182,30 +218,37 @@ def main():
 
     # extra checks beyond fly_meta (all three offsets, incl. func0-in-anat0 which David does not assert)
     S = meta["scans"]
+    has_f = "func0" in S
     volt = {}
     for key in ("anat0_in_anat1", "func0_in_anat1", "func0_in_anat0"):
         o = meta[key]
+        if o == BM.NA:
+            volt[key] = BM.NA
+            continue
         dx, dy = o["x0"] - o["volt_x0"], o["y0"] - o["volt_y0"]
         volt[key] = dict(dx_um=dx, dy_um=dy, passed=bool(abs(dx) <= BM.VOLT_TOL_UM and abs(dy) <= BM.VOLT_TOL_UM))
-    sp0 = np.asarray(BM.master_geometry(a.master_csv, fly, "anat0")["spacing"])
-    sp1 = np.asarray(BM.master_geometry(a.master_csv, fly, "anat1")["spacing"])
-    a0, p0, _ = BM.load_mean(a.fly_dir, "anat0", BM.master_geometry(a.master_csv, fly, "anat0"))
-    a1, p1, img1 = BM.load_mean(a.fly_dir, "anat1", BM.master_geometry(a.master_csv, fly, "anat1"))
+    geo = lambda s: BM.geometry(a.fly_dir, fly, s, a.master_csv)
+    sp0 = np.asarray(geo("anat0")["spacing"])
+    sp1 = np.asarray(geo("anat1")["spacing"])
+    a0, p0, _ = BM.load_mean(a.fly_dir, "anat0", geo("anat0"))
+    a1, p1, img1 = BM.load_mean(a.fly_dir, "anat1", geo("anat1"))
     start = np.asarray(meta["start"], float)
     ext0 = (np.asarray(a0.shape) - 1) * sp0
     ext1 = (np.asarray(a1.shape) - 1) * sp1
     extra = dict(
         anat0_anat1_same_spacing=bool(np.allclose(sp0, sp1)),                     # David asserts this, s42_15:730
         piezo_step_same_sign_anat0_anat1=bool(np.sign(S["anat0"]["step_um"]) == np.sign(S["anat1"]["step_um"])),
-        func0_plane0_eq_anat0_plane0=bool(S["func0"]["plane0"] == S["anat0"]["plane0"]),
-        func0_zfocus_eq_anat0_zfocus=bool(S["func0"]["zfocus"] == S["anat0"]["zfocus"]),
+        func0_plane0_eq_anat0_plane0=bool(S["func0"]["plane0"] == S["anat0"]["plane0"]) if has_f else BM.NA,
+        func0_zfocus_eq_anat0_zfocus=bool(S["func0"]["zfocus"] == S["anat0"]["zfocus"]) if has_f else BM.NA,
         protocol_B=meta["protocol"] == "B",
         anat0_footprint_inside_anat1=bool(np.all(start >= 0) and np.all(start + ext0 <= ext1)),
     )
-    func_ext = (np.asarray(BM.master_geometry(a.master_csv, fly, "func0")["shape"]) - 1) * np.asarray(
-        BM.master_geometry(a.master_csv, fly, "func0")["spacing"])
-    fs = np.array([meta["func0_in_anat0"][k] for k in ("x0", "y0", "z0")])
-    extra["func0_inside_anat0"] = bool(np.all(fs >= -1e-6) and np.all(fs + func_ext <= ext0 + 1e-6))
+    if has_f:
+        func_ext = (np.asarray(geo("func0")["shape"]) - 1) * np.asarray(geo("func0")["spacing"])
+        fs = np.array([meta["func0_in_anat0"][k] for k in ("x0", "y0", "z0")])
+        extra["func0_inside_anat0"] = bool(np.all(fs >= -1e-6) and np.all(fs + func_ext <= ext0 + 1e-6))
+    else:
+        extra["func0_inside_anat0"] = BM.NA
 
     # 4. resample
     placed, foot = place_into(a0, sp0, a1.shape, sp1, start)
@@ -220,27 +263,50 @@ def main():
 
     checks = dict(
         geometry=geo_rows,
-        per_scan_assertions={s: S[s]["checks"] for s in BM.SCANS},
+        per_scan_assertions={s: S[s]["checks"] for s in S},
         voltage_match=volt,
         extra=extra,
         footprint_anat1_index=dict(lo=np.argwhere(foot).min(0).tolist(), hi=np.argwhere(foot).max(0).tolist()),
         overlay_anat1_planes=zs,
         inputs=dict(anat0=str(p0), anat1=str(p1), master_csv=str(a.master_csv)),
     )
+    if BM.LAYOUT_NAME != "david":
+        checks["inputs"].update(master_csv=None, layout=BM.LAYOUT_NAME)
+        no_stage = [s for s in bg if all(v is None for v in bg[s]["stage_xy"].values())]
+        checks["notes"] = dict(
+            layout="{}: scan dirs {}, XMLs {}, means {}".format(BM.LAYOUT_NAME, BM.LAYOUT["dirs"], BM.LAYOUT["xml"],
+                                                                BM.LAYOUT["means"]),
+            geometry="shape = (pixelsPerLine, linesPerFrame, planes per volume) and spacing = (micronsPerPixel X, Y, "
+                     "|piezo step|) from each scan's XML; no master_2P.csv, no scan.json. scan_meta's "
+                     "step_equals_master / n_planes_equals_master therefore compare the XML with itself.",
+            stage_xy=("no stage X/Y positionCurrent in the XML of {}: assert.*.stage_xy_zero passes vacuously; that "
+                      "anat0 and anat1 share the stage frame rests on the acquisition protocol (Z Focus: {})".format(
+                          no_stage, {s: S[s]["zfocus"] for s in S})) if no_stage else "stage X/Y present in every XML",
+            nii_header="ignored (shape only); anat0_in_anat1_meta.nii.gz carries the anat1 mean's header",
+            func0="present" if has_f else "no func0 scan: func0 results are 'n/a'")
     flat = []
     for s, r in geo_rows.items():
         flat += [("geometry.{}.{}".format(s, k), v) for k, v in r["checks"].items()]
-    for s in BM.SCANS:
+    for s in S:
         flat += [("assert.{}.{}".format(s, k), v) for k, v in S[s]["checks"].items()]
-    flat += [("voltage_match.{}".format(k), v["passed"]) for k, v in volt.items()]
+    flat += [("voltage_match.{}".format(k), v if v == BM.NA else v["passed"]) for k, v in volt.items()]
     flat += [("extra.{}".format(k), v) for k, v in extra.items()]
+    is_na = lambda v: isinstance(v, str) and v == BM.NA
+    na = [k for k, v in flat if is_na(v)]
+    flat = [(k, v) for k, v in flat if not is_na(v)]
     checks["summary"] = dict(n=len(flat), n_failed=sum(1 for _, v in flat if not v),
                              failed=[k for k, v in flat if not v])
+    if na:
+        checks["summary"]["not_applicable"] = na
     BM.dump(checks, out / "checks.json")
-    log("checks: {} / {} passed; failed: {}".format(len(flat) - checks["summary"]["n_failed"], len(flat),
-                                                   checks["summary"]["failed"] or "none"))
+    log("checks: {} / {} passed; failed: {}{}".format(len(flat) - checks["summary"]["n_failed"], len(flat),
+                                                     checks["summary"]["failed"] or "none",
+                                                     "; n/a: {}".format(len(na)) if na else ""))
     for k in ("anat0_in_anat1", "func0_in_anat1", "func0_in_anat0"):
         o = meta[k]
+        if o == BM.NA:
+            log("{}: n/a".format(k))
+            continue
         log("{}: x0 {:.3f} y0 {:.3f} z0 {:.3f} um (voltage match {:.3f} / {:.3f}; old sv4_03 y0 {:.3f}; json z0 {:.3f}; "
             "y pan {:.3f})".format(k, o["x0"], o["y0"], o["z0"], o["volt_x0"], o["volt_y0"], o["old_y0_sv4_03"],
                                    o["old_z0_json"], o["pan_y_um"]))

@@ -21,6 +21,14 @@ master_2P.csv, never from the NIfTI headers (WBI subvolume_4/sv4_common.py:4-6).
 
 Paths: nothing here knows a dataset root. Every function takes the fly directory (<fly_dir>/<scan>/imaging/...,
 <fly_dir>/<scan>/moco/...) and the master_2P.csv path from the caller.
+
+Layouts (set_layout, once per process; default "david", which is the code path above, unchanged):
+  david ..... <fly>/{anat0,anat1,func0}/imaging/recording_metadata.xml, moco/channel_1_moco_mean_{struct,func}.nii(.gz);
+              shape and spacing from master_2P.csv.
+  brainsss .. a fly built by brainsss (fly_builder + make_mean_brain): <fly>/{anat_0,anat_1,func_0}/imaging/
+              {anatomy,anatomy,functional}.xml, moco/{anatomy,anatomy,functional}_channel_1_moc_mean.nii; shape and
+              spacing from the scan's own XML (geometry_from_xml); no master_2P.csv, no scan.json.
+func0 is optional in both: scans() lists it only if its XML exists, and every func0 result is NA ("n/a") without it.
 """
 import json
 from pathlib import Path
@@ -37,6 +45,35 @@ MEAN_FILES = {
     "func0": "func0/moco/channel_1_moco_mean_func",
 }
 NII_EXT = (".nii.gz", ".nii")                       # WBI sv4_common.py:63 (prefers .nii.gz)
+
+NA = "n/a"                                          # a result that does not apply (no func0): reported, never a failure
+LAYOUTS = {
+    "david": dict(
+        dirs={"anat0": "anat0", "anat1": "anat1", "func0": "func0"},
+        xml={"anat0": "recording_metadata.xml", "anat1": "recording_metadata.xml", "func0": "recording_metadata.xml"},
+        means=MEAN_FILES,
+        geometry="master_2P.csv"),
+    "brainsss": dict(                               # fly_builder.py:251-280 names, make_mean_brain.py:63 '<file>_mean.nii'
+        dirs={"anat0": "anat_0", "anat1": "anat_1", "func0": "func_0"},
+        xml={"anat0": "anatomy.xml", "anat1": "anatomy.xml", "func0": "functional.xml"},
+        means={"anat0": "anat_0/moco/anatomy_channel_1_moc_mean",
+               "anat1": "anat_1/moco/anatomy_channel_1_moc_mean",
+               "func0": "func_0/moco/functional_channel_1_moc_mean"},
+        geometry="xml"),
+}
+LAYOUT_NAME = "david"
+LAYOUT = LAYOUTS[LAYOUT_NAME]
+FUNC0_XML_FRAMES = 2000                             # brainsss func0 geometry: enough frames for several volumes
+
+
+def set_layout(name):
+    global LAYOUT_NAME, LAYOUT
+    LAYOUT_NAME, LAYOUT = name, LAYOUTS[name]
+
+
+def scans(fly_dir):
+    """The scans of this fly: anat0 and anat1 always (missing files raise where they are read), func0 if its XML exists."""
+    return tuple(s for s in SCANS if s != "func0" or xml_path(fly_dir, s).is_file())
 
 
 # ----------------------------------------------------------------------------------------------- json helpers
@@ -73,18 +110,18 @@ def dump_json(obj, path):
 
 # ----------------------------------------------------------------------------------------------- files / geometry
 def xml_path(fly_dir, scan):
-    return Path(fly_dir) / scan / "imaging" / "recording_metadata.xml"
+    return Path(fly_dir) / LAYOUT["dirs"][scan] / "imaging" / LAYOUT["xml"][scan]
 
 
 def geometry_json_path(fly_dir, scan):
     """WBI sv4_common.py:347-348."""
-    return Path(fly_dir) / scan / "imaging" / "bruker_geometry.json"
+    return Path(fly_dir) / LAYOUT["dirs"][scan] / "imaging" / "bruker_geometry.json"
 
 
 def mean_path(fly_dir, scan):
     """WBI sv4_common.py:92-98 (find_file)."""
     for ext in NII_EXT:
-        p = Path(fly_dir) / (MEAN_FILES[scan] + ext)
+        p = Path(fly_dir) / (LAYOUT["means"][scan] + ext)
         if p.is_file():
             return p
     return None
@@ -106,13 +143,40 @@ def master_geometry(master_csv, fly, scan):
                 wavelength_sp=float(r["Spectra-Physics laser wavelength"]))
 
 
+_XML_GEOMETRY = {}
+
+
+def geometry_from_xml(fly_dir, scan):
+    """brainsss layout: master_geometry's dict from the scan's own XML. shape = (pixelsPerLine, linesPerFrame, planes
+    per volume from z_table), spacing = (micronsPerPixel X, Y, |piezo step|). The master_2P.csv-only fields (rate,
+    t_dim, laser) are None: they are recorded, never used. A negative piezo step still fails scan_meta's
+    step_equals_master check, as it would for a David fly."""
+    p = xml_path(fly_dir, scan)
+    key = str(p.resolve())
+    if key not in _XML_GEOMETRY:
+        h, hpos, frames, seqs = parse_xml(p, max_frames=FUNC0_XML_FRAMES if scan == "func0" else None)
+        zt = z_table(hpos, frames, seqs, full=False)
+        _XML_GEOMETRY[key] = dict(
+            shape=(int(h["pixelsPerLine"]), int(h["linesPerFrame"]), int(zt["n_planes"])),
+            spacing=(float(h["micronsPerPixel[XAxis]"]), float(h["micronsPerPixel[YAxis]"]), abs(float(zt["step_um"]))),
+            rate_hz=None, t_dim=None, spectra_physics=None, fidelity=None, wavelength_sp=None)
+    return dict(_XML_GEOMETRY[key])
+
+
+def geometry(fly_dir, fly, scan, master_csv=None):
+    """Shape / spacing of one scan: master_2P.csv (david layout) or the scan's XML (brainsss layout)."""
+    if LAYOUT["geometry"] == "xml":
+        return geometry_from_xml(fly_dir, scan)
+    return master_geometry(master_csv, fly, scan)
+
+
 def load_mean(fly_dir, scan, geo):
     """WBI sv4_common.py:101-113 + 145-147: float32 volume of the moco mean; header ignored, shape checked against
     master_2P.csv. Returns (volume, path, nibabel image)."""
     import nibabel as nib
     p = mean_path(fly_dir, scan)
     if p is None:
-        raise FileNotFoundError("{}: no {}.nii(.gz)".format(fly_dir, MEAN_FILES[scan]))
+        raise FileNotFoundError("{}: no {}.nii(.gz)".format(fly_dir, LAYOUT["means"][scan]))
     img = nib.load(str(p))
     v = np.asarray(img.dataobj, dtype=np.float32)
     if v.ndim == 4:
@@ -270,7 +334,7 @@ def z_table(hpos, frames, seqs, full=True):
 def scan_meta(fly_dir, fly, scan, master_csv):
     """WBI s42_15:208-244: XML plane table + header of one stack, with David's assertions; geometry fields from
     bruker_geometry.json (which must exist: s42_15 reads it with a plain json.load, :215)."""
-    geo = master_geometry(master_csv, fly, scan)
+    geo = geometry(fly_dir, fly, scan, master_csv)
     xml = xml_path(fly_dir, scan)
     max_frames = 3 * geo["shape"][2] if scan == "func0" else None    # func0 XMLs are 220-340 MB: 3 volumes suffice
     h, hpos, frames, seqs = parse_xml(xml, max_frames=max_frames)
@@ -334,15 +398,17 @@ VOLT_TOL_UM = 0.05                                     # WBI s42_15:277
 def fly_meta(fly_dir, fly, master_csv):
     """WBI s42_15:268-283: the three scans' metadata, anat0 / func0 voxel (0,0,0) in anat1 and func0 in anat0, the
     protocol (A = Z Focus moved > 1 um between anat0 and anat1) and the start (x0, y0, z0). Raises like David's on any
-    failed assertion or a formula / voltage-match disagreement > 0.05 um."""
-    m = {s: scan_meta(fly_dir, fly, s, master_csv) for s in SCANS}
+    failed assertion or a formula / voltage-match disagreement > 0.05 um. Without func0, its two offsets are NA."""
+    m = {s: scan_meta(fly_dir, fly, s, master_csv) for s in scans(fly_dir)}
     off = meta_offset(m["anat0"], m["anat1"])
-    off_f = meta_offset(m["func0"], m["anat1"])
-    off_f0 = meta_offset(m["func0"], m["anat0"])
+    off_f = meta_offset(m["func0"], m["anat1"]) if "func0" in m else NA
+    off_f0 = meta_offset(m["func0"], m["anat0"]) if "func0" in m else NA
     bad = {"{}.{}".format(s, k): v for s in m for k, v in m[s]["checks"].items() if not v}
     if bad:
         raise AssertionError("{}: metadata assertions failed: {}".format(fly, bad))
     for o, name in ((off, "anat0"), (off_f, "func0")):
+        if o is NA:
+            continue
         if abs(o["x0"] - o["volt_x0"]) > VOLT_TOL_UM or abs(o["y0"] - o["volt_y0"]) > VOLT_TOL_UM:
             raise AssertionError("{} {}: scan-centre formula != voltage match ({:.3f}/{:.3f}, {:.3f}/{:.3f})".format(
                 fly, name, o["x0"], o["volt_x0"], o["y0"], o["volt_y0"]))
