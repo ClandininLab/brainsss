@@ -378,7 +378,7 @@ def main():
                                      dmap[kept]["tiles"].get("ty_um_per100", np.nan),
                                      [k_ for k_, v in flags.items() if v is True], time.time() - t0))
     # ---- figure: same planes as step 0 (step0/checks.json overlay_anat1_planes)
-    ck = a.fly_dir / "step0" / "checks.json"
+    ck = (a.meta.parent if a.meta else a.fly_dir / "step0") / "checks.json"
     zs = json.load(open(str(ck)))["overlay_anat1_planes"] if ck.exists() else \
         [int(round((st[2] + f * (sh0[2] - 1) * sp0[2]) / sp1[2])) for f in (0.25, 0.5, 0.75)]
     figure(fly, a1, a0, sp0, sp1, [Ab["start"], Ab[kept]], ["metadata (step 0)", "fitted ({})".format(kept)], zs,

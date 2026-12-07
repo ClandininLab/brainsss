@@ -110,3 +110,24 @@ To Implement:
 - create convert from .h5 to .nii
 - automatically calculate stepsize for moco based on num_cpus and brain dimensions
 - clarify parsing of photodiode recording (currently I use the 4th column of the voltage recording which corresponds to photodiode_2 for me, however we should consider standardizing this or making it more robust.)
+
+## Subvolume chain for brainsss-built flies (branch atlas-registration)
+
+`scripts/subvolume/run_subvolume_fly.sbatch` places one fly's anat_0 subvolume into its own anat_1 and on into the FDA template, then measures which of Bella's superclusters fall inside it: Step 0 (metadata placement) → Step 1 (anat0 → anat1 rigid fit) → Step 4 (anat0 → FDA through brainsss's anat_1 warp) → `bella_coverage.py`. All four steps run with `--layout brainsss`.
+
+- **Needs** (per fly, under `dataset_path`): `anat_0` and `anat_1`, each with `imaging/anatomy.xml` and `moco/anatomy_channel_1_moc_mean.nii`, plus `warp/anat_1-to-meanbrain_fwdtransforms_2umiso/` and `warp/anat_1-to-meanbrain.nii` (brainsss `align_anat`). If `func_0/imaging/functional.xml` exists, Steps 0 and 1 also check func0 and need `func_0/moco/functional_channel_1_moc_mean.nii`.
+- **Environment:** `ml python/3.12.1`, then the venv `~/venvs/subvolume` (antspyx 0.6.3, nibabel, numpy, scipy, matplotlib, pandas).
+- **Paths:**
+  - `dataset_path` and `later_path` come from `users/<sunetid>.json`.
+  - Bella's id map defaults to `<later_path>/20261008_bella_superclusters/bella_SC_ids_FDA.npy`.
+  - The template defaults to the brainsss FDA template in `WBI_shared/anat_templates/`.
+  - Environment variables override them: `USER_JSON`, `TEMPLATE`, `BELLA_IDS`. Optional JRC region names in the coverage table come from `FDA_REF`, `JRC_LABELS` and `JRC_NAMES`.
+- **Run** (from `scripts/subvolume/`; the job log goes to `scripts/subvolume/logs/<job name>_<job id>.out`):
+
+  ```shell
+  cd ~/projects/brainsss_atlas/scripts/subvolume
+  sbatch -J sv_fly_010 run_subvolume_fly.sbatch fly_010
+  ```
+
+- **Outputs:** `<dataset_path>/<fly>/subvolume/{step0,step1,step4_fda,step5_bella}/`. Step 0's `bruker_geometry` jsons go to `subvolume/step0/geometry/`. Nothing else in the fly folder is written.
+- **Stopping:** the job stops at the first step that exits with an error. Soft flags don't stop it: failed Step 0 checks and Step 1 validation flags are printed at the end of the log. Read them before using the results.

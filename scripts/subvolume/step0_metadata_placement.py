@@ -4,7 +4,8 @@ with David Tadres's method (whole_brain_imaging_2, subvolume_4.2/s42_15_a0a1_met
 :23-27): Bruker-metadata placement ONLY. No registration, no fitting, no search.
 
   1. bruker_geometry.json for anat0 / anat1 / func0 from the XMLs (WBI sv4_common.py:297-360) into
-     <fly_dir>/<scan>/imaging/ (David's s42_15 reads them, :215; they are not kept on Oak).
+     <fly_dir>/<scan>/imaging/ (David's s42_15 reads them, :215; they are not kept on Oak), or with --geometry-dir
+     into <geometry-dir>/bruker_geometry_<scan>.json (leaves the scan folders untouched; run_subvolume_fly.sbatch).
   2. Checks: XML vs master_2P.csv vs scan.json vs .nii.gz headers (shape, voxel size); David's per-scan assertions
      (s42_15:226-241); formula vs sign-free voltage match < 0.05 um (s42_15:276-279) for anat0-in-anat1,
      func0-in-anat1 and func0-in-anat0.
@@ -202,10 +203,13 @@ def main():
     ap.add_argument("--fly", default=None, help="Fly ID in master_2P.csv (default: name of --fly-dir)")
     ap.add_argument("--out", default=None, type=Path, help="default: <fly-dir>/step0")
     ap.add_argument("--layout", choices=sorted(BM.LAYOUTS), default="david", help="fly directory layout (default david)")
+    ap.add_argument("--geometry-dir", default=None, type=Path,
+                    help="write bruker_geometry_<scan>.json here instead of <scan>/imaging/bruker_geometry.json")
     a = ap.parse_args()
     if a.layout == "david" and a.master_csv is None:
         ap.error("--master-csv is required for --layout david")
     BM.set_layout(a.layout)
+    BM.GEOMETRY_JSON_DIR = a.geometry_dir
     fly = a.fly or a.fly_dir.name
     out = a.out or (a.fly_dir / "step0")
     out.mkdir(parents=True, exist_ok=True)

@@ -113,8 +113,13 @@ def xml_path(fly_dir, scan):
     return Path(fly_dir) / LAYOUT["dirs"][scan] / "imaging" / LAYOUT["xml"][scan]
 
 
+GEOMETRY_JSON_DIR = None                            # None: <scan>/imaging/ (David's place); else <dir>/bruker_geometry_<scan>.json
+
+
 def geometry_json_path(fly_dir, scan):
-    """WBI sv4_common.py:347-348."""
+    """WBI sv4_common.py:347-348; redirected to GEOMETRY_JSON_DIR when set (step 0 --geometry-dir)."""
+    if GEOMETRY_JSON_DIR is not None:
+        return Path(GEOMETRY_JSON_DIR) / "bruker_geometry_{}.json".format(scan)
     return Path(fly_dir) / LAYOUT["dirs"][scan] / "imaging" / "bruker_geometry.json"
 
 

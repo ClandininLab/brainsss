@@ -1,0 +1,3 @@
+# run_subvolume_fly.sbatch job logs (Slurm needs this folder to exist before submission)
+*
+!.gitignore
